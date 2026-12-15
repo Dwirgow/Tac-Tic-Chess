@@ -284,47 +284,74 @@
         const IconSearch = ({ size = 24, className = "" }) => <svg width={size} height={size} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" className={className}><circle cx="11" cy="11" r="8"></circle><line x1="21" y1="21" x2="16.65" y2="16.65"></line></svg>;
         const IconBird = ({ size = 24, className = "" }) => <svg width={size} height={size} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" className={className}><path d="M12 21a9 9 0 0 0 9-9c0-3.5-1.5-6-3.5-7.5C16.5 3.5 15 3 14 3c-1.5 0-3 1-4.5 2.5C7.5 7.5 6 9 6 12a9 9 0 0 0 6 9z"/><path d="M14 8a1 1 0 1 0 0-2 1 1 0 0 0 0 2z"/><path d="M7 12c-2 0-4 1-5 2.5C3 15 5 16 7 16"/></svg>;
 
+        const THEME_LABELS = {
+            quietMove: { label: "Coup tranquille", cat: "2000" },
+            defensiveMove: { label: "Défense précise", cat: "2000" },
+            intermezzo: { label: "Coup intermédiaire", cat: "2000" },
+            zugzwang: { label: "Zugzwang", cat: "2000" },
+            sacrifice: { label: "Sacrifice", cat: "2000" },
+            veryLong: { label: "Calcul profond (4+ cps)", cat: "2000" },
+            long: { label: "Calcul (3 coups)", cat: "2000" },
+            endgame: { label: "Finale", cat: "finale" },
+            rookEndgame: { label: "Finale de Tours", cat: "finale" },
+            pawnEndgame: { label: "Finale de Pions", cat: "finale" },
+            queenEndgame: { label: "Finale de Dames", cat: "finale" },
+            bishopEndgame: { label: "Finale de Fous", cat: "finale" },
+            knightEndgame: { label: "Finale de Cavaliers", cat: "finale" },
+            fork: { label: "Fourchette", cat: "tactique" },
+            pin: { label: "Clouage", cat: "tactique" },
+            skewer: { label: "Enfilade", cat: "tactique" },
+            discoveredAttack: { label: "Attaque découverte", cat: "tactique" },
+            deflection: { label: "Déviation", cat: "tactique" },
+            attraction: { label: "Attraction", cat: "tactique" },
+            clearance: { label: "Dégagement", cat: "tactique" },
+            trappedPiece: { label: "Pièce enfermée", cat: "tactique" },
+            hangingPiece: { label: "Pièce en prise", cat: "tactique" },
+            exposedKing: { label: "Roi exposé", cat: "tactique" },
+            kingsideAttack: { label: "Attaque aile Roi", cat: "tactique" },
+            backRankMate: { label: "Mat du couloir", cat: "mat" },
+            mateIn2: { label: "Mat en 2", cat: "mat" },
+            mateIn3: { label: "Mat en 3", cat: "mat" }
+        };
+
         const parseCSV = (textData) => {
             try { return JSON.parse(textData); } catch (e) {}
-    
-            // 1. On nettoie tout le texte : on supprime les guillemets et les retours chariots \r
             const cleanText = textData.replace(/"/g, '').replace(/\r/g, '');
-    
-            // 2. On découpe en lignes et on filtre pour ignorer les lignes vides
             const lines = cleanText.trim().split('\n').filter(line => line.trim() !== '');
-    
             if (lines.length === 0) return FALLBACK_DB;
 
-            const headers = lines[0].split(',');
-            const idIdx = headers.indexOf('PuzzleId');
-            const fenIdx = headers.indexOf('FEN');
-            const movesIdx = headers.indexOf('Moves');
-            const ratingIdx = headers.indexOf('Rating');
-    
+            const headers = lines[0].split(',').map(h => h.trim().toLowerCase());
+            const idIdx = headers.indexOf('puzzleid');
+            const fenIdx = headers.indexOf('fen');
+            const movesIdx = headers.indexOf('moves');
+            const ratingIdx = headers.indexOf('rating');
+            const themesIdx = headers.indexOf('themes');
+
             const parsedData = [];
-    
-            // Si on a bien trouvé nos colonnes vitales
             if (idIdx > -1 && fenIdx > -1 && movesIdx > -1) {
                 for (let i = 1; i < lines.length; i++) {
                     const cols = lines[i].split(',');
                     if (cols.length >= 4) {
                         const fen = cols[fenIdx];
                         const color = fen.includes(' b ') ? 'w' : 'b';
+                        const rawThemes = (themesIdx > -1 && cols[themesIdx])
+                            ? cols[themesIdx].trim().split(/\s+/).filter(Boolean)
+                            : [];
+                        const eloVal = parseInt(cols[ratingIdx], 10) || 1500;
                         parsedData.push({
                             id: cols[idIdx],
-                            elo: parseInt(cols[ratingIdx]) || 1500, // Sécurité si le rating est mal lu
+                            elo: eloVal,
                             fen: fen,
-                            moves: cols[movesIdx].split(' '),
-                            explanation: `Lichess #${cols[idIdx]} | ~${cols[ratingIdx]} Elo`,
+                            moves: cols[movesIdx].trim().split(/\s+/),
+                            themes: rawThemes,
+                            explanation: `Lichess #${cols[idIdx]} | ~${eloVal} Elo`,
                             color: color
                         });
                     }
                 }
             }
-    
             return parsedData.length > 0 ? parsedData : FALLBACK_DB;
         };
-
         function App() {
           const [isResourcesLoaded, setIsResourcesLoaded] = useState(false);
           const [isLoadingDB, setIsLoadingDB] = useState(false);
@@ -393,6 +420,399 @@
           const activeDrag = useRef(null);
           const [ghostPiece, setGhostPiece] = useState(null);
           const lastCompletedPuzzleRef = useRef(null);
+		  
+		  // ====================================================================
+          // NOUVEAUX ÉTATS : ELO DYNAMIQUE, THÈMES, ROUTINE 2000 & CHESS.COM
+          // ====================================================================
+          const [ratedState, setRatedState] = useState(() => {
+              const s = localStorage.getItem('tactic_rated_state');
+              return s ? JSON.parse(s) : { elo: 1900, peakElo: 1900, played: 0, solved: 0, lastDelta: null, history: [1900], seenIds: [] };
+          });
+
+          const [themeStats, setThemeStats] = useState(() => {
+              const s = localStorage.getItem('tactic_theme_stats');
+              return s ? JSON.parse(s) : {};
+          });
+          const [selectedThemeKey, setSelectedThemeKey] = useState('palier2000');
+
+          const [routineConfig, setRoutineConfig] = useState(() => {
+              const s = localStorage.getItem('tactic_routine_meta');
+              return s ? JSON.parse(s) : { streak: 0, lastCompletedDate: null, duration: 45 };
+          });
+          const [routineSession, setRoutineSession] = useState(null);
+          const [calcGuardBypass, setCalcGuardBypass] = useState(false);
+
+          const [chessComUser, setChessComUser] = useState(localStorage.getItem('tactic_chesscom_user') || '');
+          const [chessComStats, setChessComStats] = useState(() => {
+              const s = localStorage.getItem('tactic_chesscom_stats');
+              return s ? JSON.parse(s) : null;
+          });
+          const [chessComPuzzles, setChessComPuzzles] = useState(() => {
+              const s = localStorage.getItem('tactic_chesscom_puzzles');
+              return s ? JSON.parse(s) : [];
+          });
+          const [scanStatus, setScanStatus] = useState({ scanning: false, text: '', progress: 0 });
+          const [gamesToScanCount, setGamesToScanCount] = useState(5);
+
+          // 1. ENREGISTREMENT DES STATISTIQUES PAR THÈME
+          const recordThemeOutcome = (puzzle, isSolved) => {
+              if (!puzzle || !puzzle.themes || puzzle.themes.length === 0) return;
+              setThemeStats(prev => {
+                  const next = { ...prev };
+                  puzzle.themes.forEach(t => {
+                      if (THEME_LABELS[t]) {
+                          const cur = next[t] || { solved: 0, total: 0 };
+                          next[t] = { solved: cur.solved + (isSolved ? 1 : 0), total: cur.total + 1 };
+                      }
+                  });
+                  localStorage.setItem('tactic_theme_stats', JSON.stringify(next));
+                  return next;
+              });
+          };
+
+          const getWeakestThemes = () => {
+              const entries = Object.entries(themeStats)
+                  .filter(([_, v]) => v.total >= 2)
+                  .sort((a, b) => (a[1].solved / a[1].total) - (b[1].solved / b[1].total));
+              return entries.length >= 2
+                  ? entries.slice(0, 3).map(e => e[0])
+                  : ['quietMove', 'defensiveMove', 'rookEndgame'];
+          };
+
+          // 2. CALCUL ELO TACTIQUE PERSONNEL DYNAMIQUE
+          const updateTacticalElo = (puzzle, isSolved) => {
+              if (!puzzle) return;
+              const puzElo = puzzle.elo || 1900;
+              setRatedState(prev => {
+                  const expected = 1 / (1 + Math.pow(10, (puzElo - prev.elo) / 400));
+                  const K = prev.played < 15 ? 32 : 20;
+                  let delta = Math.round(K * ((isSolved ? 1 : 0) - expected));
+                  if (isSolved && delta < 3) delta = 3;
+                  if (!isSolved && delta > -3) delta = -3;
+                  const newElo = Math.max(400, prev.elo + delta);
+                  const next = {
+                      elo: newElo,
+                      peakElo: Math.max(prev.peakElo, newElo),
+                      played: prev.played + 1,
+                      solved: prev.solved + (isSolved ? 1 : 0),
+                      lastDelta: delta,
+                      history: [...(prev.history || [1900]).slice(-39), newElo],
+                      seenIds: [...(prev.seenIds || []).slice(-250), puzzle.id]
+                  };
+                  localStorage.setItem('tactic_rated_state', JSON.stringify(next));
+                  return next;
+              });
+          };
+
+          const pickMatchedRatedPuzzle = (allDbs, targetElo, seenIds = []) => {
+              const pool = [...(allDbs[1400] || []), ...(allDbs[1900] || []), ...(allDbs[2100] || [])];
+              const unseen = pool.filter(p => !seenIds.includes(p.id));
+              const source = unseen.length > 0 ? unseen : pool;
+              let candidates = source.filter(p => Math.abs(p.elo - targetElo) <= 140);
+              if (candidates.length === 0) candidates = source.filter(p => Math.abs(p.elo - targetElo) <= 320);
+              if (candidates.length === 0) candidates = source;
+              return candidates[Math.floor(Math.random() * candidates.length)];
+          };
+
+          const startRatedSession = async () => {
+              const allDbs = await loadAllDatabases();
+              const puz = pickMatchedRatedPuzzle(allDbs, ratedState.elo, ratedState.seenIds);
+              if (!puz) return;
+              setRatedState(prev => ({ ...prev, lastDelta: null }));
+              setDailyPuzzles([puz]);
+              setGlobalTime(0);
+              setView('playing');
+              initPuzzle(0, [puz]);
+          };
+
+          // 3. ENTRAÎNEMENT CIBLÉ PAR THÈME LICHESS
+          const startThemeSession = async (filterKey = selectedThemeKey) => {
+              const allDbs = await loadAllDatabases();
+              const pool = [...(allDbs[1900] || []), ...(allDbs[2100] || []), ...(allDbs[selectedElo] || [])];
+              const uniqueMap = new Map();
+              pool.forEach(p => uniqueMap.set(p.id, p));
+              const allUnique = Array.from(uniqueMap.values());
+
+              let targetTags = [filterKey];
+              if (filterKey === 'weak') targetTags = getWeakestThemes();
+              else if (filterKey === 'palier2000') targetTags = ['quietMove', 'defensiveMove', 'intermezzo', 'zugzwang', 'sacrifice', 'veryLong'];
+              else if (filterKey === 'finales') targetTags = ['endgame', 'rookEndgame', 'pawnEndgame', 'bishopEndgame', 'knightEndgame', 'queenEndgame'];
+
+              let filtered = allUnique.filter(p => (p.themes || []).some(t => targetTags.includes(t)));
+              if (filtered.length === 0) filtered = allUnique;
+
+              const sessionList = shuffleArray(filtered, Date.now().toString()).slice(0, 12);
+              setDailyPuzzles(sessionList);
+              setGlobalTime(0);
+              setView('playing');
+              initPuzzle(0, sessionList);
+          };
+
+          // 4. PARCOURS QUOTIDIEN GUIDÉ ("ROUTINE OBJECTIF 2000")
+          const startGuidedRoutine = async () => {
+              const allDbs = await loadAllDatabases();
+              const isLong = routineConfig.duration === 45;
+              const warmupPool = shuffleArray([...(allDbs[1400] || []), ...(allDbs[1900] || [])], Date.now().toString()).slice(0, 35);
+
+              const sessionObj = {
+                  phase: 1, // 1: Échauffement 3 min, 2: Calcul profond, 3: Finales & Gaffes
+                  warmupScore: 0,
+                  calcSolved: 0,
+                  calcTotal: isLong ? 7 : 5,
+                  techSolved: 0,
+                  techTotal: isLong ? 5 : 4
+              };
+              setRoutineSession(sessionObj);
+              setDailyPuzzles(warmupPool);
+              setGlobalTime(180); // 3 minutes d'échauffement
+              setView('playing');
+              initPuzzle(0, warmupPool);
+          };
+
+          const advanceRoutinePhase = async (currentSess = routineSession) => {
+              if (!currentSess) return;
+              const allDbs = await loadAllDatabases();
+
+              if (currentSess.phase === 1) {
+                  // Passage à la Phase 2 : Calcul profond (1900-2300 Elo)
+                  const hardPool = [...(allDbs[1900] || []), ...(allDbs[2100] || [])];
+                  const deepCandidates = hardPool.filter(p =>
+                      (p.themes || []).some(t => ['quietMove', 'defensiveMove', 'sacrifice', 'intermezzo', 'long', 'veryLong'].includes(t))
+                  );
+                  const chosen = shuffleArray(deepCandidates.length >= currentSess.calcTotal ? deepCandidates : hardPool, Date.now().toString() + '_p2')
+                      .slice(0, currentSess.calcTotal);
+
+                  const nextSess = { ...currentSess, phase: 2 };
+                  setRoutineSession(nextSess);
+                  setCalcGuardBypass(false);
+                  setDailyPuzzles(chosen);
+                  setGlobalTime(0);
+                  initPuzzle(0, chosen);
+              } else if (currentSess.phase === 2) {
+                  // Passage à la Phase 3 : Gaffes Chess.com + Finales + Points faibles
+                  const unmasteredCC = chessComPuzzles.filter(p => !p.mastered).slice(0, 2);
+                  const weakTags = [...getWeakestThemes(), 'endgame', 'rookEndgame', 'pawnEndgame'];
+                  const pool = [...(allDbs[1900] || []), ...(allDbs[2100] || [])];
+                  const techMatches = pool.filter(p => (p.themes || []).some(t => weakTags.includes(t)));
+                  const needed = Math.max(1, currentSess.techTotal - unmasteredCC.length);
+                  const chosenLichess = shuffleArray(techMatches.length >= needed ? techMatches : pool, Date.now().toString() + '_p3').slice(0, needed);
+                  const finalSet = [...unmasteredCC, ...chosenLichess];
+
+                  const nextSess = { ...currentSess, phase: 3, techTotal: finalSet.length };
+                  setRoutineSession(nextSess);
+                  setDailyPuzzles(finalSet);
+                  setGlobalTime(0);
+                  initPuzzle(0, finalSet);
+              } else {
+                  // Fin de la routine quotidienne -> Mise à jour de la série (streak)
+                  const todayStr = toDateString(new Date());
+                  const yesterday = new Date();
+                  yesterday.setDate(yesterday.getDate() - 1);
+                  const yestStr = toDateString(yesterday);
+
+                  setRoutineConfig(prev => {
+                      let newStreak = prev.streak;
+                      if (prev.lastCompletedDate !== todayStr) {
+                          newStreak = (prev.lastCompletedDate === yestStr) ? prev.streak + 1 : 1;
+                      }
+                      const updated = { ...prev, streak: newStreak, lastCompletedDate: todayStr };
+                      localStorage.setItem('tactic_routine_meta', JSON.stringify(updated));
+                      return updated;
+                  });
+                  setIsPaused(true);
+                  setView('summary');
+              }
+          };
+
+          // 5. CONNEXION CHESS.COM & EXTRACTION AUTOMATIQUE DES GAFFES
+          const extractPliesFromChessComPgn = (pgnText) => {
+              if (!window.Chess || !pgnText) return [];
+              const body = pgnText
+                  .replace(/\[.*?\]\s*/g, ' ')
+                  .replace(/\{[^}]*\}/g, ' ')
+                  .replace(/\([^)]*\)/g, ' ')
+                  .replace(/\$\d+/g, ' ')
+                  .replace(/\d+\.+/g, ' ')
+                  .replace(/\b(1-0|0-1|1\/2-1\/2|\*)\b/g, ' ');
+              const tokens = body.trim().split(/\s+/).filter(Boolean);
+              const sim = new window.Chess();
+              const plies = [];
+              for (let tok of tokens) {
+                  const fenBefore = sim.fen();
+                  const turn = sim.turn();
+                  const mv = sim.move(tok);
+                  if (!mv) break;
+                  const uci = mv.from + mv.to + (mv.promotion ? mv.promotion : '');
+                  plies.push({ turn, fenBefore, moveUci: uci, moveSan: mv.san, fenAfter: sim.fen() });
+              }
+              return plies;
+          };
+
+          const evalPositionWithWorker = (worker, fen, depth = 10) => {
+              return new Promise((resolve) => {
+                  let lastScore = 0;
+                  let bestMove = null;
+                  let bestPv = '';
+                  const isWhite = fen.includes(' w ');
+                  const timeout = setTimeout(() => {
+                      worker.removeEventListener('message', onMsg);
+                      resolve({ cp: lastScore, bestMove, pv: bestPv });
+                  }, 2500);
+
+                  const onMsg = (e) => {
+                      const line = e.data;
+                      if (typeof line !== 'string') return;
+                      if (line.startsWith('info') && line.includes('score')) {
+                          const cpM = line.match(/score cp (-?\d+)/);
+                          const mateM = line.match(/score mate (-?\d+)/);
+                          if (cpM) {
+                              let v = parseInt(cpM[1], 10);
+                              lastScore = isWhite ? v : -v;
+                          } else if (mateM) {
+                              let m = parseInt(mateM[1], 10);
+                              let sign = m > 0 ? 1 : -1;
+                              if (!isWhite) sign = -sign;
+                              lastScore = sign * 1200;
+                          }
+                          const pvM = line.match(/ pv (.*)/);
+                          if (pvM) bestPv = pvM[1];
+                      } else if (line.startsWith('bestmove')) {
+                          clearTimeout(timeout);
+                          worker.removeEventListener('message', onMsg);
+                          const parts = line.split(' ');
+                          bestMove = parts[1] && parts[1] !== '(none)' ? parts[1] : null;
+                          resolve({ cp: lastScore, bestMove, pv: bestPv });
+                      }
+                  };
+                  worker.addEventListener('message', onMsg);
+                  worker.postMessage('stop');
+                  worker.postMessage(`position fen ${fen}`);
+                  worker.postMessage(`go depth ${depth}`);
+              });
+          };
+
+          const syncAndAnalyzeChessCom = async () => {
+              const cleanUser = chessComUser.trim().toLowerCase();
+              if (!cleanUser || scanStatus.scanning) return;
+              localStorage.setItem('tactic_chesscom_user', cleanUser);
+              setScanStatus({ scanning: true, text: 'Connexion au profil Chess.com...', progress: 5 });
+
+              let tempWorker = null;
+              try {
+                  // Récupération des Elo réels Chess.com
+                  const statsRes = await fetch(`https://api.chess.com/pub/player/${cleanUser}/stats`);
+                  if (statsRes.ok) {
+                      const st = await statsRes.json();
+                      const extractedStats = {
+                          rapid: st.chess_rapid?.last?.rating || null,
+                          blitz: st.chess_blitz?.last?.rating || null,
+                          bullet: st.chess_bullet?.last?.rating || null
+                      };
+                      setChessComStats(extractedStats);
+                      localStorage.setItem('tactic_chesscom_stats', JSON.stringify(extractedStats));
+                  }
+
+                  // Récupération des archives mensuelles
+                  const archRes = await fetch(`https://api.chess.com/pub/player/${cleanUser}/games/archives`);
+                  if (!archRes.ok) throw new Error("Pseudo Chess.com introuvable.");
+                  const archData = await archRes.json();
+                  const archives = archData.archives || [];
+                  if (archives.length === 0) throw new Error("Aucune partie publique trouvée.");
+
+                  let collectedGames = [];
+                  for (let idx = archives.length - 1; idx >= Math.max(0, archives.length - 2); idx--) {
+                      const gRes = await fetch(archives[idx]);
+                      if (gRes.ok) {
+                          const gData = await gRes.json();
+                          const valid = (gData.games || []).filter(g => g.rules === 'chess' && g.pgn);
+                          collectedGames = [...valid.reverse(), ...collectedGames];
+                      }
+                      if (collectedGames.length >= gamesToScanCount) break;
+                  }
+                  const targetGames = collectedGames.slice(0, gamesToScanCount);
+
+                  const blob = new Blob(["importScripts('https://cdnjs.cloudflare.com/ajax/libs/stockfish.js/10.0.2/stockfish.js');"], { type: 'application/javascript' });
+                  tempWorker = new Worker(URL.createObjectURL(blob));
+                  tempWorker.postMessage('uci');
+
+                  const newBlunders = [];
+                  for (let gIdx = 0; gIdx < targetGames.length; gIdx++) {
+                      const g = targetGames[gIdx];
+                      const isUserWhite = g.white?.username?.toLowerCase() === cleanUser;
+                      const userColor = isUserWhite ? 'w' : 'b';
+                      const oppName = isUserWhite ? g.black?.username : g.white?.username;
+                      const oppRating = isUserWhite ? g.black?.rating : g.white?.rating;
+                      const userRating = (isUserWhite ? g.white?.rating : g.black?.rating) || 1900;
+                      const plies = extractPliesFromChessComPgn(g.pgn);
+
+                      let gameBlundersCount = 0;
+                      const maxPlies = Math.min(plies.length - 1, 76);
+
+                      for (let i = 12; i < maxPlies; i++) {
+                          if (plies[i].turn !== userColor || gameBlundersCount >= 3) continue;
+                          const pct = Math.round(((gIdx + (i / maxPlies)) / targetGames.length) * 90) + 8;
+                          setScanStatus({
+                              scanning: true,
+                              text: `Partie ${gIdx + 1}/${targetGames.length} vs ${oppName} (coup ${Math.floor(i / 2) + 1})...`,
+                              progress: pct
+                          });
+
+                          const beforeEval = await evalPositionWithWorker(tempWorker, plies[i].fenBefore, 10);
+                          if (!beforeEval.bestMove || beforeEval.bestMove === plies[i].moveUci) continue;
+
+                          const userScoreBefore = userColor === 'w' ? beforeEval.cp : -beforeEval.cp;
+                          if (userScoreBefore < -320) continue; // Déjà perdant
+
+                          const afterEval = await evalPositionWithWorker(tempWorker, plies[i].fenAfter, 10);
+                          const userScoreAfter = userColor === 'w' ? afterEval.cp : -afterEval.cp;
+                          const drop = userScoreBefore - userScoreAfter;
+
+                          if (drop >= 180 && userScoreAfter < 380) {
+                              const puzId = `cc_${(g.uuid || g.end_time || gIdx)}_${i}`;
+                              const bestSan = formatPV(plies[i].fenBefore, beforeEval.bestMove);
+                              const pvLine = formatPV(plies[i].fenBefore, beforeEval.pv || beforeEval.bestMove);
+                              const autoThemes = i > 56 ? ['endgame'] : [];
+
+                              newBlunders.push({
+                                  id: puzId,
+                                  elo: userRating,
+                                  fen: plies[i - 1].fenBefore,
+                                  moves: [plies[i - 1].moveUci, beforeEval.bestMove],
+                                  color: userColor,
+                                  themes: autoThemes,
+                                  mastered: false,
+                                  explanation: `Vs ${oppName} (${oppRating}) | Perte -${(drop / 100).toFixed(1)} pts\nJoué : ${plies[i].moveSan} — Meilleur : ${bestSan} (${pvLine})`
+                              });
+                              gameBlundersCount++;
+                          }
+                      }
+                  }
+
+                  setChessComPuzzles(prev => {
+                      const map = new Map();
+                      prev.forEach(p => map.set(p.id, p));
+                      newBlunders.forEach(p => { if (!map.has(p.id)) map.set(p.id, p); });
+                      const merged = Array.from(map.values());
+                      localStorage.setItem('tactic_chesscom_puzzles', JSON.stringify(merged));
+                      return merged;
+                  });
+                  setScanStatus({ scanning: false, text: `Analyse terminée : ${newBlunders.length} nouvelles gaffes extraites !`, progress: 100 });
+              } catch (err) {
+                  setScanStatus({ scanning: false, text: `Erreur : ${err.message}`, progress: 0 });
+              } finally {
+                  if (tempWorker) tempWorker.terminate();
+              }
+          };
+
+          const startChessComSession = (onlyUnmastered = true) => {
+              const list = onlyUnmastered ? chessComPuzzles.filter(p => !p.mastered) : chessComPuzzles;
+              if (list.length === 0) return;
+              const shuffled = shuffleArray(list, Date.now().toString());
+              setDailyPuzzles(shuffled);
+              setGlobalTime(0);
+              setView('playing');
+              initPuzzle(0, shuffled);
+          };
 
           const getHistoryKey = (date, elo) => `${date}_${elo}`;
 
@@ -577,22 +997,24 @@
 
           useEffect(() => {
             let interval;
-            if (view === 'playing' && !isPaused && (gameMode === 'daily' || gameMode === 'woodpecker' || gameMode === 'survival' || gameMode === 'rush')) {
+            if (view === 'playing' && !isPaused && ['daily', 'woodpecker', 'survival', 'rush', 'rated', 'themes', 'chesscom', 'routine'].includes(gameMode)) {
                 interval = setInterval(() => {
                     setGlobalTime(prev => {
-                        // En mode Pic Vert, le Cycle 1 compte le temps écoulé (de 0 vers l'infini)
-                        if (gameMode === 'woodpecker' && woodpeckerState?.currentCycle === 1) {
+                        if (gameMode === 'routine' && routineSession?.phase === 1) {
+                            if (prev <= 1) { advanceRoutinePhase(); return 0; }
+                            return prev - 1;
+                        }
+                        if ((gameMode === 'woodpecker' && woodpeckerState?.currentCycle === 1) || ['survival', 'rated', 'themes', 'chesscom', 'routine'].includes(gameMode)) {
                             return prev + 1;
                         }
-                        // Sinon c'est un compte à rebours
                         if (prev <= 1 && (gameMode === 'daily' || gameMode === 'rush')) { handleTimeOut(); return 0; }
-                        return gameMode === 'survival' ? prev + 1 : prev - 1;
+                        return prev - 1;
                     });
                     setCurrentPuzzleTime(prev => prev + 1);
                 }, 1000);
             }
             return () => clearInterval(interval);
-          }, [view, isPaused, gameMode, woodpeckerState]);
+          }, [view, isPaused, gameMode, woodpeckerState, routineSession]);
 
           const saveScoreToFirebase = async (mergedTimes) => {
               if (!fbUser || !fbDb || !window.FirebaseLib) return;
@@ -657,6 +1079,16 @@
           const handleTimeOut = () => {
             setIsPaused(true);
             setPuzzleState('failed');
+			const failedActivePuz = dailyPuzzles[currentPuzzleIdx];
+            recordThemeOutcome(failedActivePuz, false);
+            if (gameMode === 'rated' || (gameMode === 'routine' && routineSession?.phase === 2)) {
+                updateTacticalElo(failedActivePuz, false);
+            }
+            if (gameMode === 'routine' && routineSession?.phase === 1) {
+                playSound('fail');
+                setTimeout(() => { setIsAnimating(false); nextPuzzle(); }, 250);
+                return;
+            }
             if (gameMode === 'daily') {
                 let finalTimes;
                 setPuzzleTimes(prev => {
@@ -1171,6 +1603,10 @@
 			if (gameMode === 'woodpecker' && puzzleState === 'playing' && currentPuzzleTime < 3 && !isAnalysisActive) {
                 return; 
             }
+			
+			if (gameMode === 'routine' && routineSession?.phase === 2 && puzzleState === 'playing' && currentPuzzleTime < 15 && !calcGuardBypass && !isAnalysisActive) {
+                return;
+            }
 
             // Si l'analyse n'est pas active et que le problème est fini, on ne bouge rien
             if (puzzleState !== 'playing' && !isAnalysisActive) return;
@@ -1246,6 +1682,44 @@
           const handlePuzzleEnd = (status) => {
             setIsPaused(true);
             setPuzzleState(status);
+			
+			const activePuz = dailyPuzzles[currentPuzzleIdx];
+            if (status === 'solved') {
+                recordThemeOutcome(activePuz, true);
+                if (gameMode === 'rated' || (gameMode === 'routine' && routineSession?.phase === 2)) {
+                    updateTacticalElo(activePuz, true);
+                }
+                if (activePuz?.id?.startsWith('cc_')) {
+                    setChessComPuzzles(prev => {
+                        const next = prev.map(p => p.id === activePuz.id ? { ...p, mastered: true } : p);
+                        localStorage.setItem('tactic_chesscom_puzzles', JSON.stringify(next));
+                        return next;
+                    });
+                }
+            }
+            if (['rated', 'themes', 'chesscom', 'routine'].includes(gameMode)) {
+                if (gameMode === 'routine' && status === 'solved') {
+                    setRoutineSession(prev => {
+                        if (!prev) return prev;
+                        if (prev.phase === 1) return { ...prev, warmupScore: prev.warmupScore + 1 };
+                        if (prev.phase === 2) return { ...prev, calcSolved: prev.calcSolved + 1 };
+                        return { ...prev, techSolved: prev.techSolved + 1 };
+                    });
+                    if (routineSession?.phase === 1) {
+                        playSound('success');
+                        setIsAnimating(true);
+                        initialMoveTimeout.current = setTimeout(() => { setIsAnimating(false); nextPuzzle(); }, 250);
+                        return;
+                    }
+                }
+                setIsAnimating(true);
+                initialMoveTimeout.current = setTimeout(() => {
+                    setFlipped(true);
+                    if (status === 'solved') playSound('success');
+                    setIsAnimating(false);
+                }, 500);
+                return;
+            }
             
             if (gameMode === 'survival') {
                 if (status === 'solved') {
@@ -1341,6 +1815,22 @@
           const nextPuzzle = () => {
     if (isAnimating) return;
     let nextIdx = currentPuzzleIdx + 1;
+	
+	if (gameMode === 'rated') {
+        startRatedSession();
+        return;
+    }
+    if (gameMode === 'themes' || gameMode === 'chesscom') {
+        if (nextIdx < dailyPuzzles.length) initPuzzle(nextIdx, dailyPuzzles);
+        else setView('home');
+        return;
+    }
+    if (gameMode === 'routine') {
+        setCalcGuardBypass(false);
+        if (nextIdx < dailyPuzzles.length) initPuzzle(nextIdx, dailyPuzzles);
+        else advanceRoutinePhase();
+        return;
+    }
 
     if (gameMode === 'survival') {
         if (puzzleState === 'failed' || nextIdx >= survivalPuzzles.length) { 
@@ -1523,6 +2013,23 @@
                   </div>
               );
           };
+		  
+		  const ModeNavigation = () => (
+              <div className="w-full space-y-1.5 shrink-0">
+                  <div className="w-full flex bg-slate-800 p-1 rounded-xl border border-amber-500/40 shadow-inner">
+                      <button onClick={() => setGameMode('routine')} className={`flex-1 py-2 rounded-lg font-bold text-xs transition ${gameMode === 'routine' ? 'bg-emerald-500 text-slate-900 shadow-md' : 'text-slate-300'}`}>Routine 🎯</button>
+                      <button onClick={() => setGameMode('rated')} className={`flex-1 py-2 rounded-lg font-bold text-xs transition ${gameMode === 'rated' ? 'bg-amber-500 text-slate-900 shadow-md' : 'text-slate-300'}`}>Classé 📈</button>
+                      <button onClick={() => setGameMode('themes')} className={`flex-1 py-2 rounded-lg font-bold text-xs transition ${gameMode === 'themes' ? 'bg-amber-500 text-slate-900 shadow-md' : 'text-slate-300'}`}>Thèmes 🧩</button>
+                      <button onClick={() => setGameMode('chesscom')} className={`flex-1 py-2 rounded-lg font-bold text-xs transition ${gameMode === 'chesscom' ? 'bg-emerald-500 text-slate-900 shadow-md' : 'text-slate-300'}`}>Chess.com ♟️</button>
+                  </div>
+                  <div className="w-full flex bg-slate-800/70 p-1 rounded-xl border border-slate-700">
+                      <button onClick={() => setGameMode('daily')} className={`flex-1 py-1.5 rounded-lg font-bold text-[11px] transition ${gameMode === 'daily' ? 'bg-amber-500 text-slate-900' : 'text-slate-400'}`}>Classique</button>
+                      <button onClick={() => setGameMode('woodpecker')} className={`flex-1 py-1.5 rounded-lg font-bold text-[11px] transition ${gameMode === 'woodpecker' ? 'bg-amber-500 text-slate-900' : 'text-slate-400'}`}>Pic Vert 🐦</button>
+                      <button onClick={() => setGameMode('rush')} className={`flex-1 py-1.5 rounded-lg font-bold text-[11px] transition ${gameMode === 'rush' ? 'bg-indigo-500 text-white' : 'text-slate-400'}`}>Rush ⏱️</button>
+                      <button onClick={() => setGameMode('survival')} className={`flex-1 py-1.5 rounded-lg font-bold text-[11px] transition ${gameMode === 'survival' ? 'bg-amber-500 text-slate-900' : 'text-slate-400'}`}>Survie 🔥</button>
+                  </div>
+              </div>
+          );
 
           const renderHome = () => {
             let myRank = -1;
@@ -1540,6 +2047,140 @@
                 if (isSurv) return 'text-amber-500 opacity-10';
                 return isPerfect ? 'text-emerald-400 opacity-20' : (isCompleted ? 'text-red-400 opacity-20' : 'text-amber-400 opacity-20');
             };
+			if (['routine', 'rated', 'themes', 'chesscom'].includes(gameMode)) {
+                const weakList = getWeakestThemes();
+                const unmasteredCount = chessComPuzzles.filter(p => !p.mastered).length;
+                const doneToday = routineConfig.lastCompletedDate === toDateString(new Date());
+
+                return (
+                    <div className="flex flex-col items-center p-4 sm:p-6 space-y-5 w-full max-w-md mx-auto min-h-screen bg-slate-900 text-slate-100 overflow-y-auto pb-20">
+                        <div className="w-full flex justify-between items-center mt-2">
+                            <div className="w-10"></div>
+                            <h1 className="text-3xl font-black text-transparent bg-clip-text bg-gradient-to-r from-amber-200 to-amber-500">Tac-Tic Pro 2000</h1>
+                            <button onClick={() => setShowSettings(true)} className="p-2 text-slate-400 hover:text-white bg-slate-800 rounded-lg border border-slate-700"><IconSettings /></button>
+                        </div>
+
+                        <ModeNavigation />
+
+                        {gameMode === 'routine' && (
+                            <div className="w-full bg-slate-800 p-5 rounded-2xl border border-emerald-500/40 shadow-xl space-y-4">
+                                <div className="flex justify-between items-center">
+                                    <h2 className="text-xl font-black text-emerald-400">Parcours Objectif 2000</h2>
+                                    <span className="px-3 py-1 bg-slate-900 rounded-full text-xs font-bold text-amber-400 border border-slate-700">🔥 Série : {routineConfig.streak} j</span>
+                                </div>
+                                <div className="flex gap-2">
+                                    {[30, 45].map(min => (
+                                        <button key={min} onClick={() => {
+                                            const u = { ...routineConfig, duration: min };
+                                            setRoutineConfig(u);
+                                            localStorage.setItem('tactic_routine_meta', JSON.stringify(u));
+                                        }} className={`flex-1 py-2 rounded-lg font-bold text-xs border transition ${routineConfig.duration === min ? 'bg-emerald-600 border-emerald-400 text-white' : 'bg-slate-900 border-slate-700 text-slate-400'}`}>
+                                            Format {min} min
+                                        </button>
+                                    ))}
+                                </div>
+                                <div className="space-y-2 text-xs text-slate-300 bg-slate-900 p-3.5 rounded-xl border border-slate-700">
+                                    <div><strong className="text-amber-400">1. Échauffement (3 min) :</strong> Vision tactique rapide sans élimination.</div>
+                                    <div><strong className="text-indigo-400">2. Calcul Pur ({routineConfig.duration === 45 ? '7' : '5'} puz. 1900–2300) :</strong> Sans limite de temps, garde-fou anti-impulsivité de 15s + impact Elo.</div>
+                                    <div><strong className="text-emerald-400">3. Ciblé & Finales ({routineConfig.duration === 45 ? '5' : '4'} puz.) :</strong> Tes gaffes Chess.com ({unmasteredCount} en attente) + finales & thèmes faibles.</div>
+                                </div>
+                                <button onClick={startGuidedRoutine} className="w-full py-4 bg-emerald-600 hover:bg-emerald-500 text-white rounded-xl font-bold text-base shadow-lg transition flex justify-center items-center gap-2">
+                                    <IconPlay /> {doneToday ? "Refaire une séance guidée" : "Démarrer ma séance du jour"}
+                                </button>
+                            </div>
+                        )}
+
+                        {gameMode === 'rated' && (
+                            <div className="w-full bg-slate-800 p-5 rounded-2xl border border-amber-500/40 shadow-xl space-y-4">
+                                <div className="flex justify-between items-end">
+                                    <div>
+                                        <span className="text-xs uppercase text-slate-400 font-bold">Elo Tactique Personnel</span>
+                                        <div className="text-4xl font-black text-amber-400">{ratedState.elo}</div>
+                                    </div>
+                                    <div className="text-right text-xs text-slate-400">
+                                        <div>Record : <strong className="text-emerald-400">{ratedState.peakElo}</strong></div>
+                                        <div>Précision : <strong className="text-slate-200">{ratedState.played ? Math.round((ratedState.solved / ratedState.played) * 100) : 0}%</strong> ({ratedState.played})</div>
+                                    </div>
+                                </div>
+                                <div className="w-full bg-slate-900 h-3 rounded-full overflow-hidden border border-slate-700">
+                                    <div className="bg-gradient-to-r from-amber-500 to-emerald-400 h-full transition-all" style={{ width: `${Math.min(100, Math.max(5, ((ratedState.elo - 1800) / 200) * 100))}%` }}></div>
+                                </div>
+                                <p className="text-xs text-slate-400 text-center">
+                                    {ratedState.elo >= 2000 ? "🏆 Barre des 2000 Elo franchie !" : `Plus que ${2000 - ratedState.elo} pts avant l'objectif 2000 Elo`}
+                                </p>
+                                <button onClick={startRatedSession} className="w-full py-4 bg-amber-500 hover:bg-amber-400 text-slate-900 rounded-xl font-black text-base shadow-lg transition flex justify-center items-center gap-2">
+                                    <IconPlay /> Jouer en Classé (Sans chrono)
+                                </button>
+                            </div>
+                        )}
+
+                        {gameMode === 'themes' && (
+                            <div className="w-full bg-slate-800 p-5 rounded-2xl border border-slate-700 shadow-xl space-y-4">
+                                <h2 className="text-xl font-black text-amber-400">Entraînement par Thème Lichess</h2>
+                                <div className="bg-slate-900 p-3 rounded-xl border border-slate-700 text-xs">
+                                    <span className="text-slate-400 font-bold uppercase block mb-1.5">Tes 3 priorités actuelles :</span>
+                                    <div className="flex flex-wrap gap-1.5">
+                                        {weakList.map(t => (
+                                            <span key={t} className="px-2.5 py-1 bg-red-900/40 border border-red-500/40 text-red-300 rounded-full font-bold">
+                                                {THEME_LABELS[t]?.label || t} {themeStats[t] ? `(${Math.round((themeStats[t].solved / themeStats[t].total) * 100)}%)` : ''}
+                                            </span>
+                                        ))}
+                                    </div>
+                                </div>
+                                <select value={selectedThemeKey} onChange={e => setSelectedThemeKey(e.target.value)} className="w-full bg-slate-900 border border-slate-700 rounded-xl p-3 text-sm font-bold text-amber-300 outline-none">
+                                    <option value="weak">🔥 Mes points faibles automatiques</option>
+                                    <option value="palier2000">🧠 Pack Spécial 2000 Elo (Coups tranquilles, Défense, Sacrifices)</option>
+                                    <option value="finales">♔ Pack Finales Pratiques (Tours, Pions, Mineures)</option>
+                                    {Object.entries(THEME_LABELS).map(([k, v]) => (
+                                        <option key={k} value={k}>
+                                            {v.label} {themeStats[k] ? `— ${themeStats[k].solved}/${themeStats[k].total}` : ''}
+                                        </option>
+                                    ))}
+                                </select>
+                                <button onClick={() => startThemeSession(selectedThemeKey)} className="w-full py-4 bg-amber-500 hover:bg-amber-400 text-slate-900 rounded-xl font-black text-base shadow-lg transition flex justify-center items-center gap-2">
+                                    <IconPlay /> Lancer 12 problèmes ciblés
+                                </button>
+                            </div>
+                        )}
+
+                        {gameMode === 'chesscom' && (
+                            <div className="w-full bg-slate-800 p-5 rounded-2xl border border-emerald-500/40 shadow-xl space-y-4">
+                                <h2 className="text-xl font-black text-emerald-400">Mes Gaffes Chess.com</h2>
+                                <div className="flex gap-2">
+                                    <input type="text" value={chessComUser} onChange={e => setChessComUser(e.target.value)} placeholder="Ton pseudo Chess.com..." className="flex-1 bg-slate-900 border border-slate-700 rounded-xl px-3 py-2.5 text-sm font-bold text-white outline-none" />
+                                    <select value={gamesToScanCount} onChange={e => setGamesToScanCount(Number(e.target.value))} className="bg-slate-900 border border-slate-700 rounded-xl px-2 text-xs font-bold text-amber-400">
+                                        <option value={5}>5 parties</option>
+                                        <option value={10}>10 parties</option>
+                                    </select>
+                                </div>
+                                {chessComStats && (
+                                    <div className="grid grid-cols-3 gap-2 text-center bg-slate-900 p-2.5 rounded-xl border border-slate-700 text-xs">
+                                        <div><span className="text-slate-500 block">Rapide</span><strong className="text-emerald-400 text-base">{chessComStats.rapid || '--'}</strong></div>
+                                        <div><span className="text-slate-500 block">Blitz</span><strong className="text-amber-400 text-base">{chessComStats.blitz || '--'}</strong></div>
+                                        <div><span className="text-slate-500 block">Bullet</span><strong className="text-slate-300 text-base">{chessComStats.bullet || '--'}</strong></div>
+                                    </div>
+                                )}
+                                <button onClick={syncAndAnalyzeChessCom} disabled={scanStatus.scanning || !chessComUser.trim()} className="w-full py-3 bg-indigo-600 hover:bg-indigo-500 disabled:opacity-50 text-white rounded-xl font-bold text-sm shadow-md transition">
+                                    {scanStatus.scanning ? "Analyse Stockfish en cours..." : "🔄 Importer & Détecter mes gaffes"}
+                                </button>
+                                {scanStatus.text && (
+                                    <div className="space-y-1.5">
+                                        <p className="text-xs text-slate-300 text-center">{scanStatus.text}</p>
+                                        {scanStatus.scanning && (
+                                            <div className="w-full bg-slate-900 h-2 rounded-full overflow-hidden">
+                                                <div className="bg-indigo-400 h-full transition-all" style={{ width: `${scanStatus.progress}%` }}></div>
+                                            </div>
+                                        )}
+                                    </div>
+                                )}
+                                <button onClick={() => startChessComSession(unmasteredCount > 0)} disabled={chessComPuzzles.length === 0} className="w-full py-4 bg-emerald-600 hover:bg-emerald-500 disabled:opacity-40 text-white rounded-xl font-bold text-base shadow-lg transition">
+                                    ♟️ Corriger mes gaffes ({unmasteredCount} à maîtriser / {chessComPuzzles.length} total)
+                                </button>
+                            </div>
+                        )}
+                    </div>
+                );
+            }
 			if (gameMode === 'rush') {
                 return (
                     <div className="flex flex-col items-center p-4 sm:p-6 space-y-5 w-full max-w-md mx-auto min-h-screen bg-slate-900 text-slate-100 overflow-y-auto pb-20">
@@ -1551,12 +2192,7 @@
                             </button>
                         </div>
                         
-                        <div className="w-full flex bg-slate-800 p-1 rounded-xl border border-slate-700 shadow-inner shrink-0 overflow-x-auto no-scrollbar">
-                    <button onClick={() => setGameMode('daily')} className={`flex-1 min-w-[70px] py-2 rounded-lg font-bold text-xs sm:text-sm transition ${gameMode === 'daily' ? 'bg-amber-500 text-slate-900 shadow-md' : 'text-slate-400'}`}>Classique</button>
-                    <button onClick={() => setGameMode('woodpecker')} className={`flex-1 min-w-[70px] py-2 rounded-lg font-bold text-xs sm:text-sm transition ${gameMode === 'woodpecker' ? 'bg-amber-500 text-slate-900 shadow-md' : 'text-slate-400'}`}>Pic Vert 🐦</button>
-                    <button onClick={() => setGameMode('rush')} className={`flex-1 min-w-[70px] py-2 rounded-lg font-bold text-xs sm:text-sm transition ${gameMode === 'rush' ? 'bg-indigo-500 text-white shadow-md' : 'text-slate-400'}`}>Rush ⏱️</button>
-                    <button onClick={() => setGameMode('survival')} className={`flex-1 min-w-[70px] py-2 rounded-lg font-bold text-xs sm:text-sm transition ${gameMode === 'survival' ? 'bg-amber-500 text-slate-900 shadow-md' : 'text-slate-400'}`}>Survie 🔥</button>
-                </div>
+                        <ModeNavigation />
 
                         <div className="w-full">
                             <h3 className="text-xs font-bold text-slate-400 uppercase tracking-widest mb-2 pl-1">Difficulté (Elo)</h3>
@@ -1595,12 +2231,7 @@
                             </button>
                         </div>
                         
-                        <div className="w-full flex bg-slate-800 p-1 rounded-xl border border-slate-700 shadow-inner shrink-0 overflow-x-auto no-scrollbar">
-                    <button onClick={() => setGameMode('daily')} className={`flex-1 min-w-[70px] py-2 rounded-lg font-bold text-xs sm:text-sm transition ${gameMode === 'daily' ? 'bg-amber-500 text-slate-900 shadow-md' : 'text-slate-400'}`}>Classique</button>
-                    <button onClick={() => setGameMode('woodpecker')} className={`flex-1 min-w-[70px] py-2 rounded-lg font-bold text-xs sm:text-sm transition ${gameMode === 'woodpecker' ? 'bg-amber-500 text-slate-900 shadow-md' : 'text-slate-400'}`}>Pic Vert 🐦</button>
-                    <button onClick={() => setGameMode('rush')} className={`flex-1 min-w-[70px] py-2 rounded-lg font-bold text-xs sm:text-sm transition ${gameMode === 'rush' ? 'bg-indigo-500 text-white shadow-md' : 'text-slate-400'}`}>Rush ⏱️</button>
-                    <button onClick={() => setGameMode('survival')} className={`flex-1 min-w-[70px] py-2 rounded-lg font-bold text-xs sm:text-sm transition ${gameMode === 'survival' ? 'bg-amber-500 text-slate-900 shadow-md' : 'text-slate-400'}`}>Survie 🔥</button>
-                </div>
+                        <ModeNavigation />
 
                         <div className="w-full bg-slate-800 p-3 rounded-xl border border-slate-700 flex justify-between items-center shadow-md">
                             <div className="flex items-center gap-2 text-slate-300">
@@ -1663,12 +2294,7 @@
                     <button onClick={() => setShowSettings(true)} className="p-2 text-slate-400 hover:text-white bg-slate-800 rounded-lg border border-slate-700 transition"><IconSettings /></button>
                 </div>
                 
-                <div className="w-full flex bg-slate-800 p-1 rounded-xl border border-slate-700 shadow-inner shrink-0 overflow-x-auto no-scrollbar">
-                    <button onClick={() => setGameMode('daily')} className={`flex-1 min-w-[70px] py-2 rounded-lg font-bold text-xs sm:text-sm transition ${gameMode === 'daily' ? 'bg-amber-500 text-slate-900 shadow-md' : 'text-slate-400'}`}>Classique</button>
-                    <button onClick={() => setGameMode('woodpecker')} className={`flex-1 min-w-[70px] py-2 rounded-lg font-bold text-xs sm:text-sm transition ${gameMode === 'woodpecker' ? 'bg-amber-500 text-slate-900 shadow-md' : 'text-slate-400'}`}>Pic Vert 🐦</button>
-                    <button onClick={() => setGameMode('rush')} className={`flex-1 min-w-[70px] py-2 rounded-lg font-bold text-xs sm:text-sm transition ${gameMode === 'rush' ? 'bg-indigo-500 text-white shadow-md' : 'text-slate-400'}`}>Rush ⏱️</button>
-                    <button onClick={() => setGameMode('survival')} className={`flex-1 min-w-[70px] py-2 rounded-lg font-bold text-xs sm:text-sm transition ${gameMode === 'survival' ? 'bg-amber-500 text-slate-900 shadow-md' : 'text-slate-400'}`}>Survie 🔥</button>
-                </div>
+                <ModeNavigation />
 
                 {!woodpeckerState && (
                     <div className="w-full">
@@ -1820,12 +2446,7 @@
                     </button>
                 </div>
                 
-                <div className="w-full flex bg-slate-800 p-1 rounded-xl border border-slate-700 shadow-inner shrink-0 overflow-x-auto no-scrollbar">
-                    <button onClick={() => setGameMode('daily')} className={`flex-1 min-w-[70px] py-2 rounded-lg font-bold text-xs sm:text-sm transition ${gameMode === 'daily' ? 'bg-amber-500 text-slate-900 shadow-md' : 'text-slate-400'}`}>Classique</button>
-                    <button onClick={() => setGameMode('woodpecker')} className={`flex-1 min-w-[70px] py-2 rounded-lg font-bold text-xs sm:text-sm transition ${gameMode === 'woodpecker' ? 'bg-amber-500 text-slate-900 shadow-md' : 'text-slate-400'}`}>Pic Vert 🐦</button>
-                    <button onClick={() => setGameMode('rush')} className={`flex-1 min-w-[70px] py-2 rounded-lg font-bold text-xs sm:text-sm transition ${gameMode === 'rush' ? 'bg-indigo-500 text-white shadow-md' : 'text-slate-400'}`}>Rush ⏱️</button>
-                    <button onClick={() => setGameMode('survival')} className={`flex-1 min-w-[70px] py-2 rounded-lg font-bold text-xs sm:text-sm transition ${gameMode === 'survival' ? 'bg-amber-500 text-slate-900 shadow-md' : 'text-slate-400'}`}>Survie 🔥</button>
-                </div>
+                <ModeNavigation />
 
                 <div className="w-full bg-slate-800 p-3 rounded-xl border border-slate-700 flex justify-between items-center shadow-md">
                     <div className="flex items-center gap-2 text-slate-300">
@@ -2490,17 +3111,33 @@
                     }}>
                       <div className="absolute w-full h-full backface-hidden">{renderBoard()}</div>
                       
-                      <div className="absolute w-full h-full backface-hidden rotate-y-180 bg-slate-800 rounded-xl border border-slate-600 p-6 flex flex-col justify-center items-center text-center shadow-2xl">
-                        <h3 className={`text-2xl font-bold mb-4 ${puzzleState === 'solved' ? 'text-emerald-400' : 'text-red-400'}`}>{puzzleState === 'solved' ? 'Problème Résolu !' : 'Problème Non Résolu'}</h3>
-                        <div className="bg-slate-900 p-5 rounded-lg border border-slate-700 mb-6 w-full">
-                          <p className="font-mono text-amber-300 mb-2 text-base">
+                      <div className="absolute w-full h-full backface-hidden rotate-y-180 bg-slate-800 rounded-xl border border-slate-600 p-5 flex flex-col justify-center items-center text-center shadow-2xl overflow-y-auto">
+                        <h3 className={`text-2xl font-bold mb-3 ${puzzleState === 'solved' ? 'text-emerald-400' : 'text-red-400'}`}>{puzzleState === 'solved' ? 'Problème Résolu !' : 'Problème Non Résolu'}</h3>
+                        <div className="bg-slate-900 p-4 rounded-lg border border-slate-700 mb-3 w-full">
+                          <p className="font-mono text-amber-300 mb-1.5 text-base">
                               {(lastCompletedPuzzleRef.current || currentPuzzle).explanation.split('\n')[0]}
                           </p>
                           <p className="text-slate-300 text-sm leading-relaxed">
                               {(lastCompletedPuzzleRef.current || currentPuzzle).explanation.split('\n')[1]}
                           </p>
                         </div>
-                        <p className="text-sm text-slate-500 mb-8">Cliquez sur la carte pour revoir l'échiquier.</p>
+
+                        {ratedState.lastDelta !== null && (gameMode === 'rated' || (gameMode === 'routine' && routineSession?.phase === 2)) && (
+                            <div className={`mb-2.5 font-black text-lg ${ratedState.lastDelta >= 0 ? 'text-emerald-400' : 'text-red-400'}`}>
+                                Elo Tactique : {ratedState.elo} ({ratedState.lastDelta >= 0 ? `+${ratedState.lastDelta}` : ratedState.lastDelta})
+                            </div>
+                        )}
+                        <div className="flex flex-wrap justify-center gap-1.5 mb-3">
+                            {((lastCompletedPuzzleRef.current || currentPuzzle).themes || [])
+                                .filter(t => THEME_LABELS[t])
+                                .map(t => (
+                                    <span key={t} className="px-2 py-0.5 bg-indigo-900/60 border border-indigo-500/40 rounded-full text-[11px] font-bold text-indigo-200">
+                                        {THEME_LABELS[t].label}
+                                    </span>
+                                ))}
+                        </div>
+
+                        <p className="text-sm text-slate-500 mb-1">Cliquez sur la carte pour revoir l'échiquier.</p>
                       </div>
                     </div>
                   </div>
@@ -2627,6 +3264,24 @@
                       ) : (
                           <button onClick={(e) => { e.stopPropagation(); nextPuzzle(); }} disabled={isAnimating || rushState.mistakes >= 3} className="w-full py-2.5 bg-indigo-600 hover:bg-indigo-500 disabled:opacity-50 text-white rounded-xl font-bold shadow-lg text-base transition">
                               {rushState.mistakes >= 3 ? "Terminer le Rush" : "Problème Suivant"}
+                          </button>
+                      )
+                  )}
+				  
+				  {['rated', 'themes', 'chesscom', 'routine'].includes(gameMode) && (
+                      puzzleState === 'playing' ? (
+                          gameMode === 'routine' && routineSession?.phase === 2 && currentPuzzleTime < 15 && !calcGuardBypass ? (
+                              <button onClick={() => setCalcGuardBypass(true)} className="w-full py-2.5 bg-indigo-900/50 border border-indigo-400/50 text-indigo-200 rounded-xl font-bold text-sm">
+                                  🧠 Calcul profond ({15 - currentPuzzleTime}s) — Cliquer pour jouer maintenant
+                              </button>
+                          ) : (
+                              <button onClick={surrenderPuzzle} disabled={isAnimating} className="w-full py-2.5 bg-slate-800 hover:bg-red-900/30 text-slate-300 hover:text-red-400 border border-slate-700 rounded-xl font-bold text-base">
+                                  Voir la solution
+                              </button>
+                          )
+                      ) : (
+                          <button onClick={(e) => { e.stopPropagation(); nextPuzzle(); }} disabled={isAnimating} className="w-full py-2.5 bg-emerald-600 hover:bg-emerald-500 text-white rounded-xl font-bold shadow-lg text-base transition">
+                              Problème Suivant
                           </button>
                       )
                   )}
