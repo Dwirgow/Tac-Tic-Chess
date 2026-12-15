@@ -2560,8 +2560,8 @@ const loadAllDatabases = async () => {
                                         </div>
                                         <div className="space-y-2 text-xs text-slate-300 bg-slate-900 p-3.5 rounded-xl border border-slate-700">
                                             <div><strong className="text-amber-400">1. Échauffement (3 min) :</strong> Vision rapide (~{Math.max(600, ratedState.elo - 220)} Elo), sans impact Elo.</div>
-                                            <div><strong className="text-indigo-400">2. Calcul Pur ({routineConfig.duration === 45 ? '7' : '5'} carrés) :</strong> Niveau ~{ratedState.elo + 120} Elo, réflexion 15s min, impact Elo.</div>
-                                            <div><strong className="text-emerald-400">3. Ciblé & Finales ({routineConfig.duration === 45 ? '5' : '4'} carrés) :</strong> Tes gaffes Chess.com ({unmasteredCount}) + finales & thèmes faibles.</div>
+                                            <div><strong className="text-indigo-400">2. Calcul Pur ({routineConfig.duration === 45 ? '7' : '5'} problèmes) :</strong> Niveau ~{ratedState.elo + 120} Elo, réflexion 15s min, impact Elo.</div>
+                                            <div><strong className="text-emerald-400">3. Ciblé & Finales ({routineConfig.duration === 45 ? '5' : '4'} problèmes) :</strong> Tes gaffes Chess.com ({unmasteredCount}) + finales & thèmes faibles.</div>
                                         </div>
                                         <button onClick={startGuidedRoutine} className="w-full py-4 bg-emerald-600 hover:bg-emerald-500 text-white rounded-xl font-bold text-base shadow-lg transition flex justify-center items-center gap-2">
                                             <IconPlay /> {doneToday ? "Lancer une nouvelle séance" : "Démarrer ma séance du jour"}
