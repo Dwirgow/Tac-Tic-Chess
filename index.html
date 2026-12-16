@@ -3,7 +3,7 @@
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover">
-    <meta name="theme-color" content="#0f172a">
+    <meta name="theme-color" content="#020617">
     
     <meta name="apple-mobile-web-app-capable" content="yes">
     <meta name="mobile-web-app-capable" content="yes">
@@ -63,6 +63,35 @@
             font-family: 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace !important;
             font-variant-numeric: tabular-nums;
         }
+        .safe-top {
+            padding-top: env(safe-area-inset-top, 0px);
+        }
+        .safe-bottom {
+            padding-bottom: max(0.5rem, env(safe-area-inset-bottom, 0px));
+        }
+        @keyframes pieceSlide {
+            from { transform: translate(var(--slide-x, 0%), var(--slide-y, 0%)); }
+            to { transform: translate(0%, 0%); }
+        }
+        .piece-sliding {
+            animation: pieceSlide 150ms cubic-bezier(0.22, 1, 0.36, 1) forwards;
+            will-change: transform;
+        }
+        @keyframes viewFade {
+            from { opacity: 0; transform: translateY(4px); }
+            to { opacity: 1; transform: translateY(0); }
+        }
+        .animate-view-fade {
+            animation: viewFade 160ms cubic-bezier(0.22, 1, 0.36, 1) both;
+        }
+        @keyframes badgePop {
+            0% { opacity: 0; transform: scale(0.35); }
+            70% { transform: scale(1.12); }
+            100% { opacity: 1; transform: scale(1); }
+        }
+        .animate-badge-pop {
+            animation: badgePop 180ms cubic-bezier(0.22, 1, 0.36, 1) forwards;
+        }
         ::-webkit-scrollbar { width: 6px; height: 6px; }
         ::-webkit-scrollbar-track { background: transparent; }
         ::-webkit-scrollbar-thumb { background: #1e293b; border-radius: 9999px; }
@@ -114,6 +143,7 @@
         // 3. CONFIGURATION DES THÈMES (COULEURS ET PIÈCES)
         // ============================================================================
         const BOARD_THEMES = {
+            ardoise: { name: "Ardoise & Ambre", light: 'bg-[#dce2ea]', dark: 'bg-[#5b6b7f]', selected: 'bg-[#d99b26]', lastLight: 'bg-[#efe0a6]', lastDark: 'bg-[#9b8c56]', textL: 'text-[#5b6b7f]', textD: 'text-[#dce2ea]' },
             vert: { name: "Vert Classique", light: 'bg-[#eeeed2]', dark: 'bg-[#769656]', selected: 'bg-[#baca44]', lastLight: 'bg-[#f6f669]', lastDark: 'bg-[#baba32]', textL: 'text-[#769656]', textD: 'text-[#eeeed2]' },
             bleu: { name: "Bleu Lichess", light: 'bg-[#dee3e6]', dark: 'bg-[#8ca2ad]', selected: 'bg-[#73b5c6]', lastLight: 'bg-[#a3d1df]', lastDark: 'bg-[#679eb0]', textL: 'text-[#8ca2ad]', textD: 'text-[#dee3e6]' },
             bois: { name: "Bois", light: 'bg-[#f0d9b5]', dark: 'bg-[#b58863]', selected: 'bg-[#e8c27a]', lastLight: 'bg-[#f4d673]', lastDark: 'bg-[#cfa351]', textL: 'text-[#b58863]', textD: 'text-[#f0d9b5]' },
@@ -264,21 +294,117 @@
         };
 
         // ============================================================================
-        // FONCTION DE GESTION DES SONS
+        // CACHE HORS-LIGNE INDEXEDDB (25 000 PROBLÈMES INSTANTANÉS < 0.1s)
         // ============================================================================
-        const playSound = (type) => {
-            const urls = {
-                move: 'https://cdn.jsdelivr.net/gh/lichess-org/lila@master/public/sound/standard/Move.ogg',
-                capture: 'https://cdn.jsdelivr.net/gh/lichess-org/lila@master/public/sound/standard/Capture.ogg',
-                check: 'https://images.chesscomfiles.com/chess-themes/sounds/_MP3_/default/move-check.mp3',
-                flip: 'https://cdn.jsdelivr.net/gh/lichess-org/lila@master/public/sound/standard/GenericNotify.ogg',
-                success: 'https://cdn.jsdelivr.net/gh/lichess-org/lila@master/public/sound/standard/GenericNotify.ogg',
-                fail: 'https://cdn.jsdelivr.net/gh/lichess-org/lila@master/public/sound/standard/Error.ogg'
+        const IDB_NAME = 'TacTicPuzzlesCache_v1';
+        const IDB_STORE = 'databases';
+
+        const openPuzzlesIDB = () => new Promise((resolve, reject) => {
+            if (typeof indexedDB === 'undefined') return reject(new Error('IndexedDB non disponible'));
+            const req = indexedDB.open(IDB_NAME, 1);
+            req.onupgradeneeded = (e) => {
+                const db = e.target.result;
+                if (!db.objectStoreNames.contains(IDB_STORE)) {
+                    db.createObjectStore(IDB_STORE);
+                }
             };
-            if (urls[type]) {
-                const audio = new Audio(urls[type]);
-                audio.play().catch(e => {}); 
+            req.onsuccess = () => resolve(req.result);
+            req.onerror = () => reject(req.error);
+        });
+
+        const idbGetEloDb = async (elo) => {
+            try {
+                const db = await openPuzzlesIDB();
+                return await new Promise((resolve) => {
+                    const tx = db.transaction(IDB_STORE, 'readonly');
+                    const req = tx.objectStore(IDB_STORE).get(String(elo));
+                    req.onsuccess = () => resolve(Array.isArray(req.result) && req.result.length > 10 ? req.result : null);
+                    req.onerror = () => resolve(null);
+                });
+            } catch (e) {
+                return null;
             }
+        };
+
+        const idbSetEloDb = async (elo, puzzles) => {
+            try {
+                if (!Array.isArray(puzzles) || puzzles.length <= 10) return;
+                const db = await openPuzzlesIDB();
+                await new Promise((resolve) => {
+                    const tx = db.transaction(IDB_STORE, 'readwrite');
+                    tx.objectStore(IDB_STORE).put(puzzles, String(elo));
+                    tx.oncomplete = () => resolve(true);
+                    tx.onerror = () => resolve(false);
+                });
+            } catch (e) {}
+        };
+
+        const idbClearAllDbs = async () => {
+            try {
+                const db = await openPuzzlesIDB();
+                await new Promise((resolve) => {
+                    const tx = db.transaction(IDB_STORE, 'readwrite');
+                    tx.objectStore(IDB_STORE).clear();
+                    tx.oncomplete = () => resolve(true);
+                    tx.onerror = () => resolve(false);
+                });
+            } catch (e) {}
+        };
+
+        // ============================================================================
+        // BANQUE AUDIO PRÉCHARGÉE SANS LATENCE & RETOUR HAPTIQUE
+        // ============================================================================
+        const SOUND_URLS = {
+            move: 'https://cdn.jsdelivr.net/gh/lichess-org/lila@master/public/sound/standard/Move.ogg',
+            capture: 'https://cdn.jsdelivr.net/gh/lichess-org/lila@master/public/sound/standard/Capture.ogg',
+            check: 'https://images.chesscomfiles.com/chess-themes/sounds/_MP3_/default/move-check.mp3',
+            flip: 'https://cdn.jsdelivr.net/gh/lichess-org/lila@master/public/sound/standard/GenericNotify.ogg',
+            success: 'https://cdn.jsdelivr.net/gh/lichess-org/lila@master/public/sound/standard/GenericNotify.ogg',
+            fail: 'https://cdn.jsdelivr.net/gh/lichess-org/lila@master/public/sound/standard/Error.ogg'
+        };
+
+        const SOUND_POOL = {};
+        const preloadSounds = () => {
+            try {
+                Object.entries(SOUND_URLS).forEach(([key, url]) => {
+                    if (!SOUND_POOL[key]) {
+                        const a1 = new Audio(url);
+                        a1.preload = 'auto';
+                        const a2 = new Audio(url);
+                        a2.preload = 'auto';
+                        SOUND_POOL[key] = { idx: 0, list: [a1, a2] };
+                    }
+                });
+            } catch (e) {}
+        };
+        preloadSounds();
+
+        const playSound = (type) => {
+            const isMuted = localStorage.getItem('tactic_sound') === 'off';
+            const hapticsOn = localStorage.getItem('tactic_haptics') !== 'off';
+
+            if (hapticsOn && typeof navigator !== 'undefined' && navigator.vibrate) {
+                try {
+                    if (type === 'success') navigator.vibrate([12, 35, 18]);
+                    else if (type === 'fail') navigator.vibrate(35);
+                    else if (type === 'capture' || type === 'check') navigator.vibrate(14);
+                    else if (type === 'move') navigator.vibrate(8);
+                } catch (e) {}
+            }
+
+            if (isMuted) return;
+            try {
+                const pool = SOUND_POOL[type];
+                if (pool && pool.list.length > 0) {
+                    const audio = pool.list[pool.idx % pool.list.length];
+                    pool.idx = (pool.idx + 1) % pool.list.length;
+                    audio.currentTime = 0;
+                    audio.play().catch(() => {});
+                } else if (SOUND_URLS[type]) {
+                    const fallback = new Audio(SOUND_URLS[type]);
+                    fallback.play().catch(() => {});
+                }
+            } catch (e) {}
         };
 
         const posToAlgebraic = (r, c) => String.fromCharCode(97 + c) + (8 - r);
@@ -313,6 +439,9 @@
         const IconCpu = ({ size = 16, className = "" }) => <svg width={size} height={size} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.75" strokeLinecap="round" strokeLinejoin="round" className={className}><rect width="16" height="16" x="4" y="4" rx="2"/><rect width="6" height="6" x="9" y="9" rx="1"/><path d="M15 2v2"/><path d="M15 20v2"/><path d="M2 15h2"/><path d="M2 9h2"/><path d="M20 15h2"/><path d="M20 9h2"/><path d="M9 2v2"/><path d="M9 20v2"/></svg>;
         const IconLink = ({ size = 16, className = "" }) => <svg width={size} height={size} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.75" strokeLinecap="round" strokeLinejoin="round" className={className}><path d="M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71"/><path d="M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71"/></svg>;
 		const IconZap = ({ size = 18, className = "" }) => <svg width={size} height={size} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.75" strokeLinecap="round" strokeLinejoin="round" className={className}><polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"/></svg>;
+        const IconVolumeOn = ({ size = 17, className = "" }) => <svg width={size} height={size} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.75" strokeLinecap="round" strokeLinejoin="round" className={className}><polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"/><path d="M15.54 8.46a5 5 0 0 1 0 7.07"/><path d="M19.07 4.93a10 10 0 0 1 0 14.14"/></svg>;
+        const IconVolumeOff = ({ size = 17, className = "" }) => <svg width={size} height={size} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.75" strokeLinecap="round" strokeLinejoin="round" className={className}><polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"/><line x1="22" x2="16" y1="9" y2="15"/><line x1="16" x2="22" y1="9" y2="15"/></svg>;
+        const IconDatabase = ({ size = 15, className = "" }) => <svg width={size} height={size} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.75" strokeLinecap="round" strokeLinejoin="round" className={className}><ellipse cx="12" cy="5" rx="9" ry="3"/><path d="M3 5V19A9 3 0 0 0 21 19V5"/><path d="M3 12A9 3 0 0 0 21 12"/></svg>;
         
 		const THEME_LABELS = {
             quietMove: { label: "Coup tranquille", cat: "2000" },
@@ -398,9 +527,68 @@
           const [username, setUsername] = useState(localStorage.getItem('tactic_username') || `Joueur${Math.floor(Math.random()*10000)}`);
           const [isEditingUsername, setIsEditingUsername] = useState(false);
 
-          const [boardTheme, setBoardTheme] = useState(localStorage.getItem('tactic_boardTheme') || 'vert');
+          const [boardTheme, setBoardTheme] = useState(localStorage.getItem('tactic_boardTheme') || 'ardoise');
           const [pieceTheme, setPieceTheme] = useState(localStorage.getItem('tactic_pieceTheme') || 'alpha');
           const [showSettings, setShowSettings] = useState(false);
+
+          const [soundEnabled, setSoundEnabled] = useState(() => localStorage.getItem('tactic_sound') !== 'off');
+          const [hapticsEnabled, setHapticsEnabled] = useState(() => localStorage.getItem('tactic_haptics') !== 'off');
+          const [slideAnim, setSlideAnim] = useState(null);
+          const slideCounterRef = useRef(0);
+          const [wrongMoveSquare, setWrongMoveSquare] = useState(null);
+          const [pendingConfirm, setPendingConfirm] = useState(null);
+          const [cacheRefreshStatus, setCacheRefreshStatus] = useState('');
+          const [activityLog, setActivityLog] = useState(() => {
+              try {
+                  const raw = localStorage.getItem('tactic_activity_log');
+                  return raw ? JSON.parse(raw) : {};
+              } catch (e) {
+                  return {};
+              }
+          });
+
+          useEffect(() => {
+              if (!pendingConfirm) return;
+              const t = setTimeout(() => setPendingConfirm(null), 3500);
+              return () => clearTimeout(t);
+          }, [pendingConfirm]);
+
+          const toggleSound = () => {
+              setSoundEnabled(prev => {
+                  const next = !prev;
+                  localStorage.setItem('tactic_sound', next ? 'on' : 'off');
+                  return next;
+              });
+          };
+
+          const toggleHaptics = () => {
+              setHapticsEnabled(prev => {
+                  const next = !prev;
+                  localStorage.setItem('tactic_haptics', next ? 'on' : 'off');
+                  if (next && typeof navigator !== 'undefined' && navigator.vibrate) {
+                      try { navigator.vibrate(12); } catch (e) {}
+                  }
+                  return next;
+              });
+          };
+
+          const triggerSlide = (fromAlg, toAlg) => {
+              if (!fromAlg || !toAlg || fromAlg === toAlg) {
+                  setSlideAnim(null);
+                  return;
+              }
+              slideCounterRef.current += 1;
+              setSlideAnim({ fromAlg, toAlg, id: slideCounterRef.current });
+          };
+
+          const recordDailyActivity = (inc = 1) => {
+              const todayKey = toDateString(new Date());
+              setActivityLog(prev => {
+                  const next = { ...prev, [todayKey]: (prev[todayKey] || 0) + inc };
+                  localStorage.setItem('tactic_activity_log', JSON.stringify(next));
+                  return next;
+              });
+          };
 
           const [gameMode, setGameMode] = useState('daily'); 
           const [view, setView] = useState('home');
@@ -1489,27 +1677,54 @@
               }
           }, [currentFen, isAnalysisActive, engineWorker]);
 
-const loadAllDatabases = async () => {
-              let currentDbs = { ...databases };
-              let missingElos = ELO_CATEGORIES.filter(e => !currentDbs[e] || currentDbs[e].length === 0);
+          const databasesRef = useRef(databases);
+          useEffect(() => {
+              databasesRef.current = databases;
+          }, [databases]);
+
+          const loadAllDatabases = async (forceNetwork = false) => {
+              let currentDbs = { ...(databasesRef.current || databases) };
+              let missingElos = forceNetwork
+                  ? [...ELO_CATEGORIES]
+                  : ELO_CATEGORIES.filter(e => !currentDbs[e] || currentDbs[e].length === 0);
 
               if (missingElos.length > 0) {
                   setIsLoadingDB(true);
                   await Promise.all(missingElos.map(async (elo) => {
                       try {
-                          const res = await fetch(ELO_URLS[elo], { cache: "no-cache" });
+                          if (!forceNetwork) {
+                              const cached = await idbGetEloDb(elo);
+                              if (cached && cached.length > 10) {
+                                  currentDbs[elo] = cached;
+                                  return;
+                              }
+                          }
+                          const res = await fetch(ELO_URLS[elo]);
                           if (!res.ok) throw new Error("Erreur réseau");
                           const text = await res.text();
                           const parsed = parseCSV(text);
                           currentDbs[elo] = parsed;
+                          if (parsed && parsed !== FALLBACK_DB && parsed.length > 10) {
+                              idbSetEloDb(elo, parsed);
+                          }
                       } catch (e) {
-                          currentDbs[elo] = FALLBACK_DB;
+                          const cachedFallback = await idbGetEloDb(elo);
+                          currentDbs[elo] = (cachedFallback && cachedFallback.length > 0) ? cachedFallback : FALLBACK_DB;
                       }
                   }));
+                  databasesRef.current = currentDbs;
                   setDatabases(currentDbs);
                   setIsLoadingDB(false);
               }
               return currentDbs;
+          };
+
+          const refreshOfflineCache = async () => {
+              setCacheRefreshStatus('Mise à jour...');
+              await idbClearAllDbs();
+              await loadAllDatabases(true);
+              setCacheRefreshStatus('Base hors-ligne à jour');
+              setTimeout(() => setCacheRefreshStatus(''), 3000);
           };
 
           useEffect(() => {
@@ -1764,16 +1979,18 @@ const loadAllDatabases = async () => {
           const initPuzzle = (idx, puzList = dailyPuzzles) => {
             const puz = puzList[idx];
             if(!puz) return;
-            
+
             const newGame = new window.Chess(puz.fen);
             if (initialMoveTimeout.current) clearTimeout(initialMoveTimeout.current);
 
             setIsAnalysisActive(false);
             if (engineWorker) engineWorker.postMessage('stop');
 
-            setCurrentLine(puz.moves); 
+            setSlideAnim(null);
+            setWrongMoveSquare(null);
+            setCurrentLine(puz.moves);
             setGame(newGame);
-            setCurrentFen(newGame.fen()); 
+            setCurrentFen(newGame.fen());
             setCurrentPuzzleIdx(idx);
             setHistoryIndex(0);
             setMaxHistoryIndex(0);
@@ -1781,25 +1998,26 @@ const loadAllDatabases = async () => {
             setPuzzleState('playing');
             setFlipped(false);
             setSelectedSquare(null);
-            setIsPaused(true); 
+            setIsPaused(true);
             setIsAnimating(true);
 
             initialMoveTimeout.current = setTimeout(() => {
               const firstMoveUci = puz.moves[0];
               const firstMove = newGame.move({ from: firstMoveUci.substring(0, 2), to: firstMoveUci.substring(2, 4), promotion: firstMoveUci.length === 5 ? firstMoveUci[4] : 'q' });
-              
+
               if (firstMove) {
+                 triggerSlide(firstMoveUci.substring(0, 2), firstMoveUci.substring(2, 4));
                  if (newGame.in_check()) playSound('check');
                  else if (firstMove.captured) playSound('capture');
                  else playSound('move');
               }
-              
+
               setCurrentFen(newGame.fen());
               setHistoryIndex(1);
               setMaxHistoryIndex(1);
               setIsPaused(false);
               setIsAnimating(false);
-            }, 1000);
+            }, 350);
           };
 			const pushRushScoreToFirebase = async (score) => {
               if (!fbUser || !fbDb || !window.FirebaseLib) return;
@@ -2031,6 +2249,7 @@ const loadAllDatabases = async () => {
             setIsPaused(true);
             setIsAnimating(true);
             setPuzzleState('failed');
+            recordDailyActivity(1);
 
             const failedActivePuz = dailyPuzzles[currentPuzzleIdx];
             recordThemeOutcome(failedActivePuz, false);
@@ -2119,7 +2338,8 @@ const loadAllDatabases = async () => {
             }
 
             const startAnimation = () => {
-              if (didMakeWrongMove) { game.undo(); setCurrentFen(game.fen()); }
+              setWrongMoveSquare(null);
+              if (didMakeWrongMove) { setSlideAnim(null); game.undo(); setCurrentFen(game.fen()); }
               let tempIndex = historyIndex;
 
               const playNext = () => {
@@ -2127,15 +2347,15 @@ const loadAllDatabases = async () => {
                   setHistoryIndex(tempIndex);
                   setMaxHistoryIndex(tempIndex);
                   initialMoveTimeout.current = setTimeout(() => {
-                      playSound('fail');
                       setFlipped(true);
                       setIsAnimating(false);
-                  }, 600);
+                  }, 420);
                   return;
                 }
                 const nextUci = currentLine[tempIndex];
                 const m = game.move({ from: nextUci.substring(0, 2), to: nextUci.substring(2, 4), promotion: nextUci.length === 5 ? nextUci[4] : 'q' });
                 if (m) {
+                    triggerSlide(nextUci.substring(0, 2), nextUci.substring(2, 4));
                     if (game.in_check()) playSound('check');
                     else if (m.captured) playSound('capture');
                     else playSound('move');
@@ -2144,18 +2364,18 @@ const loadAllDatabases = async () => {
                 tempIndex++;
                 setHistoryIndex(tempIndex);
                 setMaxHistoryIndex(tempIndex);
-                initialMoveTimeout.current = setTimeout(playNext, 500);
+                initialMoveTimeout.current = setTimeout(playNext, 420);
               };
 
-              if (didMakeWrongMove) initialMoveTimeout.current = setTimeout(playNext, 500);
+              if (didMakeWrongMove) initialMoveTimeout.current = setTimeout(playNext, 380);
               else playNext();
             };
 
-            if (didMakeWrongMove) initialMoveTimeout.current = setTimeout(startAnimation, 800);
+            if (didMakeWrongMove) initialMoveTimeout.current = setTimeout(startAnimation, 720);
             else startAnimation();
           };
 		  
-          const processMove = (fromR, fromC, toR, toC) => {
+          const processMove = (fromR, fromC, toR, toC, viaDrag = false) => {
             if (!game || isAnimating) return;
             const fromAlg = posToAlgebraic(fromR, fromC);
             const toAlg = posToAlgebraic(toR, toC);
@@ -2164,18 +2384,22 @@ const loadAllDatabases = async () => {
             if (isAnalysisActive) {
                 const moveAttempt = game.move({ from: fromAlg, to: toAlg, promotion: 'q' });
                 if (moveAttempt) {
+                    setWrongMoveSquare(null);
+                    if (viaDrag) setSlideAnim(null);
+                    else triggerSlide(fromAlg, toAlg);
+
                     const uci = fromAlg + toAlg + (moveAttempt.promotion ? moveAttempt.promotion : '');
                     const newCurrentLine = currentLine.slice(0, historyIndex);
                     newCurrentLine.push(uci);
                     setCurrentLine(newCurrentLine);
-                    
+
                     setHistoryIndex(historyIndex + 1);
                     setMaxHistoryIndex(historyIndex + 1);
-                    
+
                     if (game.in_check()) playSound('check');
                     else if (moveAttempt.captured) playSound('capture');
                     else playSound('move');
-                    
+
                     setCurrentFen(game.fen());
                 }
                 setSelectedSquare(null);
@@ -2193,17 +2417,21 @@ const loadAllDatabases = async () => {
             const moveAttempt = game.move({ from: fromAlg, to: toAlg, promotion: 'q' });
             if (moveAttempt === null) { setSelectedSquare(null); return; }
 
-            if (game.in_check()) playSound('check');
-            else if (moveAttempt.captured) playSound('capture');
-            else playSound('move');
+            if (viaDrag) setSlideAnim(null);
+            else triggerSlide(fromAlg, toAlg);
 
             if (fromAlg === expectedUci.substring(0, 2) && toAlg === expectedUci.substring(2, 4)) {
+              if (game.in_check()) playSound('check');
+              else if (moveAttempt.captured) playSound('capture');
+              else playSound('move');
+
+              setWrongMoveSquare(null);
               setCurrentFen(game.fen());
               setSelectedSquare(null);
               setHistoryIndex(prev => prev + 1);
               setMaxHistoryIndex(prev => prev + 1);
 
-              const currentPuzzle = dailyPuzzles[currentPuzzleIdx];
+              const currentPuzzle = gameMode === 'woodpecker' ? woodpeckerPuzzles[currentPuzzleIdx] : dailyPuzzles[currentPuzzleIdx];
               if (historyIndex + 1 === currentPuzzle.moves.length) {
                 handlePuzzleEnd('solved');
               } else {
@@ -2212,27 +2440,30 @@ const loadAllDatabases = async () => {
                 setTimeout(() => {
                   const oppUci = currentPuzzle.moves[historyIndex + 1];
                   const oppMove = game.move({ from: oppUci.substring(0, 2), to: oppUci.substring(2, 4), promotion: oppUci.length === 5 ? oppUci[4] : 'q' });
-                  
+
                   if (oppMove) {
+                      triggerSlide(oppUci.substring(0, 2), oppUci.substring(2, 4));
                       if (game.in_check()) playSound('check');
                       else if (oppMove.captured) playSound('capture');
                       else playSound('move');
                   }
-                  
+
                   setCurrentFen(game.fen());
                   setHistoryIndex(prev => prev + 1);
                   setMaxHistoryIndex(prev => prev + 1);
-                  
+
                   if (historyIndex + 2 === currentPuzzle.moves.length) handlePuzzleEnd('solved');
                   else { setIsPaused(false); setIsAnimating(false); }
-                }, 500);
+                }, 260);
               }
             } else {
+              playSound('fail');
+              setWrongMoveSquare(toAlg);
               setCurrentFen(game.fen());
               setSelectedSquare(null);
               animateSolutionAndFail(true);
               if (gameMode === 'survival') {
-                  saveSurvivalProgress(currentPuzzleIdx, 'completed'); 
+                  saveSurvivalProgress(currentPuzzleIdx, 'completed');
               }
             }
           };
@@ -2240,39 +2471,37 @@ const loadAllDatabases = async () => {
           const handlePointerDown = (e, r, c) => {
             if (e.button !== undefined && e.button !== 0) return;
             if (isAnimating || !game) return;
-            
-            if (puzzleState === 'playing' && isPaused && !isAnalysisActive) return; 
-			
-			if (gameMode === 'woodpecker' && puzzleState === 'playing' && currentPuzzleTime < 3 && !isAnalysisActive) {
-                return; 
-            }
-			
-			if (gameMode === 'routine' && routineSession?.phase === 2 && puzzleState === 'playing' && currentPuzzleTime < 15 && !calcGuardBypass && !isAnalysisActive) {
+
+            if (puzzleState === 'playing' && isPaused && !isAnalysisActive) return;
+
+            if (gameMode === 'woodpecker' && puzzleState === 'playing' && currentPuzzleTime < 3 && !isAnalysisActive) {
                 return;
             }
 
-            // Si l'analyse n'est pas active et que le problème est fini, on ne bouge rien
+            if (gameMode === 'routine' && routineSession?.phase === 2 && puzzleState === 'playing' && currentPuzzleTime < 15 && !calcGuardBypass && !isAnalysisActive) {
+                return;
+            }
+
             if (puzzleState !== 'playing' && !isAnalysisActive) return;
 
-            // Pendant le jeu, force à être au bout de la ligne
-            if (puzzleState === 'playing' && historyIndex !== maxHistoryIndex && !isAnalysisActive) { 
-                navigateHistory(maxHistoryIndex - historyIndex); 
-                return; 
+            if (puzzleState === 'playing' && historyIndex !== maxHistoryIndex && !isAnalysisActive) {
+                navigateHistory(maxHistoryIndex - historyIndex);
+                return;
             }
 
             const alg = posToAlgebraic(r, c);
             const piece = game.get(alg);
-            const currentPuzzleColor = dailyPuzzles[currentPuzzleIdx].color;
-            
-            // Le joueur peut bouger toutes les pièces pendant l'analyse libre
-            const isPlayerPiece = isAnalysisActive 
-                ? (piece && piece.color === game.turn()) 
-                : (puzzleState === 'playing' 
-                    ? (piece && piece.color === currentPuzzleColor) 
+            const activePuz = gameMode === 'woodpecker' ? woodpeckerPuzzles[currentPuzzleIdx] : dailyPuzzles[currentPuzzleIdx];
+            const currentPuzzleColor = activePuz?.color;
+
+            const isPlayerPiece = isAnalysisActive
+                ? (piece && piece.color === game.turn())
+                : (puzzleState === 'playing'
+                    ? (piece && piece.color === currentPuzzleColor)
                     : false);
 
             if (!isPlayerPiece) {
-              if (selectedSquare) processMove(selectedSquare.r, selectedSquare.c, r, c);
+              if (selectedSquare) processMove(selectedSquare.r, selectedSquare.c, r, c, false);
               return;
             }
 
@@ -2289,13 +2518,35 @@ const loadAllDatabases = async () => {
             if (!activeDrag.current.isDragging) {
               const dx = e.clientX - activeDrag.current.startX;
               const dy = e.clientY - activeDrag.current.startY;
-              if (Math.sqrt(dx * dx + dy * dy) > 5) activeDrag.current.isDragging = true;
+              if (Math.sqrt(dx * dx + dy * dy) > 4) activeDrag.current.isDragging = true;
             }
 
             if (activeDrag.current.isDragging) {
               let charMap = null;
               if (activeDrag.current.piece) charMap = activeDrag.current.piece.color === 'w' ? activeDrag.current.piece.type.toUpperCase() : activeDrag.current.piece.type;
-              setGhostPiece({ piece: charMap, originR: activeDrag.current.r, originC: activeDrag.current.c, x: e.clientX, y: e.clientY });
+              const { boardRect, squareSize } = activeDrag.current;
+              const relX = e.clientX - boardRect.left;
+              const relY = e.clientY - boardRect.top;
+              const vC = Math.floor(relX / squareSize);
+              const vR = Math.floor(relY / squareSize);
+              const activePuz = gameMode === 'woodpecker' ? woodpeckerPuzzles[currentPuzzleIdx] : dailyPuzzles[currentPuzzleIdx];
+              const isBlackToPlay = activePuz && activePuz.color === 'b';
+              let hoverR = null;
+              let hoverC = null;
+              if (vC >= 0 && vC < 8 && vR >= 0 && vR < 8) {
+                  hoverC = isBlackToPlay ? 7 - vC : vC;
+                  hoverR = isBlackToPlay ? 7 - vR : vR;
+              }
+              setGhostPiece({
+                  piece: charMap,
+                  originR: activeDrag.current.r,
+                  originC: activeDrag.current.c,
+                  hoverR,
+                  hoverC,
+                  size: Math.round(squareSize * 1.12),
+                  x: e.clientX,
+                  y: e.clientY
+              });
             }
           };
 
@@ -2311,13 +2562,13 @@ const loadAllDatabases = async () => {
               const toC = Math.floor(x / squareSize);
               const toR = Math.floor(y / squareSize);
 
-              const currentPuzzle = dailyPuzzles[currentPuzzleIdx];
+              const currentPuzzle = gameMode === 'woodpecker' ? woodpeckerPuzzles[currentPuzzleIdx] : dailyPuzzles[currentPuzzleIdx];
               const isBlackToPlay = currentPuzzle && currentPuzzle.color === 'b';
               const logicalToC = isBlackToPlay ? 7 - toC : toC;
               const logicalToR = isBlackToPlay ? 7 - toR : toR;
 
               if (logicalToC >= 0 && logicalToC < 8 && logicalToR >= 0 && logicalToR < 8) {
-                if (fromR !== logicalToR || fromC !== logicalToC) processMove(fromR, fromC, logicalToR, logicalToC);
+                if (fromR !== logicalToR || fromC !== logicalToC) processMove(fromR, fromC, logicalToR, logicalToC, true);
               }
             }
           };
@@ -2325,6 +2576,7 @@ const loadAllDatabases = async () => {
           const handlePuzzleEnd = (status) => {
             setIsPaused(true);
             setPuzzleState(status);
+            if (status === 'solved') recordDailyActivity(1);
 
             const activePuz = dailyPuzzles[currentPuzzleIdx];
             if (status === 'solved') {
@@ -2646,35 +2898,48 @@ const loadAllDatabases = async () => {
           };
 
           const navigateHistory = (dir) => {
-            if (isAnimating) return; 
-            
+            if (isAnimating) return;
+
             let newIndex = historyIndex + dir;
-            if (newIndex < 0) newIndex = 0; 
-            
+            if (newIndex < 0) newIndex = 0;
+
             const limit = (puzzleState === 'playing' && !isAnalysisActive) ? maxHistoryIndex : currentLine.length;
             if (newIndex > limit) newIndex = limit;
-            
+            if (newIndex === historyIndex) return;
+
+            setWrongMoveSquare(null);
+            const currentPuzzle = gameMode === 'woodpecker' ? woodpeckerPuzzles[currentPuzzleIdx] : dailyPuzzles[currentPuzzleIdx];
+            const lineToUse = (puzzleState === 'playing' && !isAnalysisActive) ? currentPuzzle.moves : currentLine;
+
+            if (dir === 1 && lineToUse[newIndex - 1]) {
+                const u = lineToUse[newIndex - 1];
+                triggerSlide(u.substring(0, 2), u.substring(2, 4));
+            } else if (dir === -1 && lineToUse[newIndex]) {
+                const u = lineToUse[newIndex];
+                triggerSlide(u.substring(2, 4), u.substring(0, 2));
+            } else {
+                setSlideAnim(null);
+            }
+
             setHistoryIndex(newIndex);
-            
-            const currentPuzzle = dailyPuzzles[currentPuzzleIdx];
+
             const newGame = new window.Chess(currentPuzzle.fen);
             let lastMove = null;
-            
-            const lineToUse = (puzzleState === 'playing' && !isAnalysisActive) ? currentPuzzle.moves : currentLine;
-            
             for (let i = 0; i < newIndex; i++) {
               const m = lineToUse[i];
               if (m) {
                 lastMove = newGame.move({ from: m.substring(0, 2), to: m.substring(2, 4), promotion: m.length === 5 ? m[4] : 'q' });
               }
             }
-            
+
             if (lastMove) {
                 if (newGame.in_check()) playSound('check');
                 else if (lastMove.captured) playSound('capture');
                 else playSound('move');
+            } else if (newIndex === 0) {
+                playSound('move');
             }
-            
+
             setGame(newGame);
             setCurrentFen(newGame.fen());
           };
@@ -2693,6 +2958,8 @@ const loadAllDatabases = async () => {
           const toggleStockfishAnalysis = () => {
               const puz = gameMode === 'woodpecker' ? woodpeckerPuzzles[currentPuzzleIdx] : dailyPuzzles[currentPuzzleIdx];
               if (!puz) return;
+              setSlideAnim(null);
+              setWrongMoveSquare(null);
               if (!isAnalysisActive) {
                   setIsAnalysisActive(true);
                   setFlipped(false);
@@ -2758,18 +3025,49 @@ const loadAllDatabases = async () => {
           const SettingsModal = () => {
               if (!showSettings) return null;
               return (
-                  <div className="fixed inset-0 bg-slate-950/80 flex items-center justify-center z-[200] p-4 backdrop-blur-sm" onClick={() => setShowSettings(false)}>
-                      <div className="bg-slate-900 p-6 rounded-2xl w-full max-w-md border border-slate-800 shadow-2xl relative" onClick={e => e.stopPropagation()}>
-                          <div className="flex justify-between items-center mb-6">
-                              <h2 className="text-lg font-bold text-slate-100">Apparence de l'échiquier</h2>
+                  <div className="fixed inset-0 bg-slate-950/80 flex items-center justify-center z-[200] p-4 backdrop-blur-sm animate-view-fade" onClick={() => setShowSettings(false)}>
+                      <div className="bg-slate-900 p-6 rounded-2xl w-full max-w-md border border-slate-800 shadow-2xl relative max-h-[90dvh] overflow-y-auto" onClick={e => e.stopPropagation()}>
+                          <div className="flex justify-between items-center mb-5">
+                              <h2 className="text-lg font-bold text-slate-100">Préférences & Apparence</h2>
                               <button onClick={() => setShowSettings(false)} className="p-1.5 rounded-lg text-slate-400 hover:text-slate-100 hover:bg-slate-800 transition">
                                   <IconX size={18} />
                               </button>
                           </div>
 
-                          <div className="space-y-6">
+                          <div className="space-y-5">
+                              {/* Audio & Haptique */}
+                              <div className="grid grid-cols-2 gap-2.5">
+                                  <button
+                                      type="button"
+                                      onClick={toggleSound}
+                                      className={`p-3 rounded-xl border text-left transition flex items-center justify-between ${
+                                          soundEnabled ? 'bg-amber-500/10 border-amber-500/50 text-slate-100' : 'bg-slate-950/70 border-slate-800 text-slate-400'
+                                      }`}
+                                  >
+                                      <div>
+                                          <div className="text-xs font-semibold">Sons</div>
+                                          <div className="text-[10px] text-slate-400">{soundEnabled ? 'Activés' : 'Coupés'}</div>
+                                      </div>
+                                      {soundEnabled ? <IconVolumeOn size={17} className="text-amber-400" /> : <IconVolumeOff size={17} className="text-slate-500" />}
+                                  </button>
+
+                                  <button
+                                      type="button"
+                                      onClick={toggleHaptics}
+                                      className={`p-3 rounded-xl border text-left transition flex items-center justify-between ${
+                                          hapticsEnabled ? 'bg-amber-500/10 border-amber-500/50 text-slate-100' : 'bg-slate-950/70 border-slate-800 text-slate-400'
+                                      }`}
+                                  >
+                                      <div>
+                                          <div className="text-xs font-semibold">Haptique</div>
+                                          <div className="text-[10px] text-slate-400">{hapticsEnabled ? 'Vibrations' : 'Désactivé'}</div>
+                                      </div>
+                                      <IconZap size={16} className={hapticsEnabled ? 'text-amber-400' : 'text-slate-500'} />
+                                  </button>
+                              </div>
+
                               <div>
-                                  <label className="text-[11px] font-semibold text-slate-400 uppercase tracking-wider mb-2.5 block">Palette du plateau</label>
+                                  <label className="text-[11px] font-semibold text-slate-400 uppercase tracking-wider mb-2 block">Palette du plateau</label>
                                   <div className="grid grid-cols-3 gap-2">
                                       {Object.entries(BOARD_THEMES).map(([key, t]) => (
                                           <button key={key} onClick={() => handleBoardThemeChange(key)} className={`p-2 rounded-xl border transition-all flex flex-col items-center ${boardTheme === key ? 'border-amber-500 bg-slate-800/90' : 'border-slate-800 bg-slate-950/60 hover:border-slate-700'}`}>
@@ -2784,7 +3082,7 @@ const loadAllDatabases = async () => {
                               </div>
 
                               <div>
-                                  <label className="text-[11px] font-semibold text-slate-400 uppercase tracking-wider mb-2.5 block">Style des pièces</label>
+                                  <label className="text-[11px] font-semibold text-slate-400 uppercase tracking-wider mb-2 block">Style des pièces</label>
                                   <div className="grid grid-cols-3 gap-2">
                                       {Object.entries(PIECE_THEMES).map(([key, name]) => (
                                           <button key={key} onClick={() => handlePieceThemeChange(key)} className={`p-2.5 rounded-xl border transition-all flex flex-col items-center justify-center h-20 ${pieceTheme === key ? 'border-amber-500 bg-slate-800/90' : 'border-slate-800 bg-slate-950/60 hover:border-slate-700'}`}>
@@ -2793,6 +3091,21 @@ const loadAllDatabases = async () => {
                                           </button>
                                       ))}
                                   </div>
+                              </div>
+
+                              <div className="pt-3 border-t border-slate-800/80 flex items-center justify-between gap-3">
+                                  <div className="flex items-center gap-2 text-xs text-slate-400">
+                                      <IconDatabase size={15} className="text-amber-400 shrink-0" />
+                                      <span>{cacheRefreshStatus || 'Base hors-ligne active (IndexedDB)'}</span>
+                                  </div>
+                                  <button
+                                      type="button"
+                                      onClick={refreshOfflineCache}
+                                      disabled={isLoadingDB}
+                                      className="px-2.5 py-1.5 rounded-lg bg-slate-950 hover:bg-slate-800 border border-slate-800 text-[11px] font-semibold text-slate-300 transition shrink-0"
+                                  >
+                                      Actualiser CSV
+                                  </button>
                               </div>
                           </div>
                       </div>
@@ -2984,6 +3297,114 @@ const loadAllDatabases = async () => {
               );
           };
 
+          // Grille d'assiduité minimaliste (style GitHub - 8 dernières semaines)
+          const ActivityHeatmap = () => {
+              const todayObj = new Date();
+              todayObj.setHours(0, 0, 0, 0);
+              const todayStr = toDateString(todayObj);
+              const dow = todayObj.getDay();
+              const distToMonday = dow === 0 ? -6 : 1 - dow;
+              const currentMonday = new Date(todayObj);
+              currentMonday.setDate(todayObj.getDate() + distToMonday);
+
+              const numWeeks = 8;
+              const startMonday = new Date(currentMonday);
+              startMonday.setDate(currentMonday.getDate() - (numWeeks - 1) * 7);
+
+              const getDayCount = (dStr) => {
+                  const logged = activityLog[dStr] || 0;
+                  const hEntry = history[`${dStr}_perso`];
+                  const classicCount = hEntry ? (hEntry.officialTimes || hEntry.times || []).filter(t => t !== null).length : 0;
+                  const survCount = survivalHistory[dStr]?.score || 0;
+                  const routineCount = routineConfig.lastCompletedDate === dStr ? 10 : 0;
+                  return Math.max(logged, classicCount + survCount, routineCount);
+              };
+
+              const weeks = [];
+              let activeDays = 0;
+              let totalSolved8w = 0;
+
+              for (let w = 0; w < numWeeks; w++) {
+                  const days = [];
+                  for (let d = 0; d < 7; d++) {
+                      const cellDate = new Date(startMonday);
+                      cellDate.setDate(startMonday.getDate() + w * 7 + d);
+                      const dStr = toDateString(cellDate);
+                      const isFuture = cellDate > todayObj;
+                      const count = isFuture ? 0 : getDayCount(dStr);
+                      if (!isFuture && count > 0) {
+                          activeDays += 1;
+                          totalSolved8w += count;
+                      }
+                      days.push({ dStr, count, isFuture, isToday: dStr === todayStr });
+                  }
+                  weeks.push(days);
+              }
+
+              const getLevelClass = (count, isFuture) => {
+                  if (isFuture) return 'bg-slate-950/30 border-slate-900/40';
+                  if (count === 0) return 'bg-slate-950 border-slate-800/90';
+                  if (count <= 4) return 'bg-amber-500/20 border-amber-500/30';
+                  if (count <= 11) return 'bg-amber-500/45 border-amber-500/50';
+                  if (count <= 22) return 'bg-amber-500/75 border-amber-400/70';
+                  return 'bg-amber-400 border-amber-300';
+              };
+
+              const dayInitials = ['L', 'M', 'M', 'J', 'V', 'S', 'D'];
+
+              return (
+                  <div className="bg-slate-900/80 border border-slate-800 rounded-2xl p-5 sm:p-6 space-y-4">
+                      <div className="flex items-center justify-between gap-2">
+                          <div>
+                              <span className="text-[11px] font-semibold uppercase tracking-wider text-amber-400">Régularité</span>
+                              <h3 className="text-base font-bold text-slate-100 mt-0.5">Assiduité sur 8 semaines</h3>
+                          </div>
+                          <div className="text-right font-mono text-xs text-slate-400">
+                              <strong className="text-slate-100">{activeDays}</strong> j actifs · <strong className="text-amber-400">{totalSolved8w}</strong> prob.
+                          </div>
+                      </div>
+
+                      <div className="bg-slate-950/60 p-3.5 rounded-xl border border-slate-800">
+                          <div className="flex items-center gap-2.5">
+                              <div className="grid grid-rows-7 gap-1.5 text-[9px] font-mono text-slate-500 pr-0.5">
+                                  {dayInitials.map((lbl, idx) => (
+                                      <div key={idx} className="h-3.5 flex items-center leading-none">
+                                          {idx % 2 === 0 ? lbl : ''}
+                                      </div>
+                                  ))}
+                              </div>
+                              <div className="flex-1 grid grid-cols-8 gap-1.5">
+                                  {weeks.map((week, wIdx) => (
+                                      <div key={wIdx} className="grid grid-rows-7 gap-1.5">
+                                          {week.map((day) => (
+                                              <div
+                                                  key={day.dStr}
+                                                  title={day.isFuture ? day.dStr : `${day.dStr} : ${day.count} problème(s)`}
+                                                  className={`h-3.5 w-full rounded-[4px] border transition-colors ${getLevelClass(day.count, day.isFuture)} ${day.isToday ? 'ring-1 ring-slate-300/70' : ''}`}
+                                              />
+                                          ))}
+                                      </div>
+                                  ))}
+                              </div>
+                          </div>
+
+                          <div className="flex items-center justify-between text-[10px] text-slate-500 font-mono mt-3 pt-2 border-t border-slate-800/70">
+                              <span>Série actuelle : {routineConfig.streak} j</span>
+                              <div className="flex items-center gap-1">
+                                  <span className="mr-1">Moins</span>
+                                  <span className="w-2.5 h-2.5 rounded-[2px] bg-slate-950 border border-slate-800 inline-block" />
+                                  <span className="w-2.5 h-2.5 rounded-[2px] bg-amber-500/20 border border-amber-500/30 inline-block" />
+                                  <span className="w-2.5 h-2.5 rounded-[2px] bg-amber-500/45 border border-amber-500/50 inline-block" />
+                                  <span className="w-2.5 h-2.5 rounded-[2px] bg-amber-500/75 border border-amber-400/70 inline-block" />
+                                  <span className="w-2.5 h-2.5 rounded-[2px] bg-amber-400 border border-amber-300 inline-block" />
+                                  <span className="ml-1">Plus</span>
+                              </div>
+                          </div>
+                      </div>
+                  </div>
+              );
+          };
+
           const renderMiniSquares = (resultsArray) => (
               <div className="flex flex-wrap gap-1.5">
                   {(resultsArray || []).map((res, idx) => (
@@ -3093,7 +3514,7 @@ const loadAllDatabases = async () => {
               return (
                   <div className="min-h-screen w-full bg-slate-950 bg-[radial-gradient(ellipse_at_top,_rgba(245,158,11,0.05),_transparent_55%)] text-slate-100 pb-16">
                       {/* BARRE SUPÉRIEURE ÉPURÉE */}
-                      <header className="sticky top-0 z-30 backdrop-blur-md bg-slate-950/85 border-b border-slate-800/80">
+                      <header className="sticky top-0 z-30 backdrop-blur-md bg-slate-950/85 border-b border-slate-800/80 safe-top">
                           <div className="max-w-5xl mx-auto px-4 sm:px-6 h-16 flex items-center justify-between gap-3">
                               <div className="flex items-center gap-3">
                                   <div className="w-8 h-8 rounded-lg bg-amber-500/10 border border-amber-500/30 flex items-center justify-center text-amber-400">
@@ -3152,8 +3573,16 @@ const loadAllDatabases = async () => {
                                   )}
 
                                   <button
+                                      onClick={toggleSound}
+                                      title={soundEnabled ? "Couper le son" : "Activer le son"}
+                                      className="p-2 rounded-lg bg-slate-900 border border-slate-800 hover:border-slate-700 text-slate-400 hover:text-slate-100 transition"
+                                  >
+                                      {soundEnabled ? <IconVolumeOn size={17} /> : <IconVolumeOff size={17} className="text-slate-500" />}
+                                  </button>
+
+                                  <button
                                       onClick={() => setShowSettings(true)}
-                                      title="Apparence de l'échiquier"
+                                      title="Préférences & Apparence"
                                       className="p-2 rounded-lg bg-slate-900 border border-slate-800 hover:border-slate-700 text-slate-400 hover:text-slate-100 transition"
                                   >
                                       <IconSettings size={17} />
@@ -3197,7 +3626,7 @@ const loadAllDatabases = async () => {
 
                           {/* ==================== ONGLET 1 : AUJOURD'HUI ==================== */}
                           {homeTab === 'today' && (
-                              <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
+                              <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start animate-view-fade">
                                   {/* Colonne gauche : Routine Objectif 2000 */}
                                   <div className="lg:col-span-7 bg-slate-900/80 border border-slate-800 rounded-2xl p-5 sm:p-6 space-y-5">
                                       <div className="flex items-start justify-between gap-3">
@@ -3251,10 +3680,21 @@ const loadAllDatabases = async () => {
                                                       <IconPlay size={16} /> Reprendre la séance
                                                   </button>
                                                   <button
-                                                      onClick={() => { if (window.confirm("Réinitialiser la séance en cours ?")) saveRoutineSession(null); }}
-                                                      className="py-3 px-4 bg-slate-900 hover:bg-slate-800 text-slate-400 hover:text-rose-300 rounded-xl font-semibold text-xs border border-slate-800 transition"
+                                                      onClick={() => {
+                                                          if (pendingConfirm === 'reset_routine') {
+                                                              saveRoutineSession(null);
+                                                              setPendingConfirm(null);
+                                                          } else {
+                                                              setPendingConfirm('reset_routine');
+                                                          }
+                                                      }}
+                                                      className={`py-3 px-4 rounded-xl font-semibold text-xs border transition ${
+                                                          pendingConfirm === 'reset_routine'
+                                                              ? 'bg-rose-500/15 border-rose-500/50 text-rose-300'
+                                                              : 'bg-slate-900 hover:bg-slate-800 text-slate-400 hover:text-rose-300 border-slate-800'
+                                                      }`}
                                                   >
-                                                      Réinitialiser
+                                                      {pendingConfirm === 'reset_routine' ? 'Confirmer ?' : 'Réinitialiser'}
                                                   </button>
                                               </div>
                                           </div>
@@ -3464,7 +3904,7 @@ const loadAllDatabases = async () => {
 
                           {/* ==================== ONGLET 2 : MODES ==================== */}
                           {homeTab === 'modes' && (
-                              <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
+                              <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start animate-view-fade">
                                   {/* Grille de sélection des 5 modes */}
                                   <div className="lg:col-span-5 grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-1 gap-2.5">
                                       {MODES_CATALOG.map(({ key, title, desc, Icon, badge }) => {
@@ -3499,7 +3939,7 @@ const loadAllDatabases = async () => {
                                   </div>
 
                                   {/* Panneau de configuration du mode sélectionné */}
-                                  <div className="lg:col-span-7 bg-slate-900/80 border border-slate-800 rounded-2xl p-5 sm:p-6">
+                                  <div key={activeModeCard} className="lg:col-span-7 bg-slate-900/80 border border-slate-800 rounded-2xl p-5 sm:p-6 animate-view-fade">
                                       {activeModeCard === 'routine' && (
                                           <div className="space-y-5">
                                               <div className="flex items-start justify-between gap-3">
@@ -3553,10 +3993,21 @@ const loadAllDatabases = async () => {
                                                               <IconPlay size={16} /> Reprendre la séance
                                                           </button>
                                                           <button
-                                                              onClick={() => { if (window.confirm("Réinitialiser la séance en cours ?")) saveRoutineSession(null); }}
-                                                              className="py-3 px-4 bg-slate-900 hover:bg-slate-800 text-slate-400 hover:text-rose-300 rounded-xl font-semibold text-xs border border-slate-800 transition"
+                                                              onClick={() => {
+                                                                  if (pendingConfirm === 'reset_routine_m') {
+                                                                      saveRoutineSession(null);
+                                                                      setPendingConfirm(null);
+                                                                  } else {
+                                                                      setPendingConfirm('reset_routine_m');
+                                                                  }
+                                                              }}
+                                                              className={`py-3 px-4 rounded-xl font-semibold text-xs border transition ${
+                                                                  pendingConfirm === 'reset_routine_m'
+                                                                      ? 'bg-rose-500/15 border-rose-500/50 text-rose-300'
+                                                                      : 'bg-slate-900 hover:bg-slate-800 text-slate-400 hover:text-rose-300 border-slate-800'
+                                                              }`}
                                                           >
-                                                              Réinitialiser
+                                                              {pendingConfirm === 'reset_routine_m' ? 'Confirmer ?' : 'Réinitialiser'}
                                                           </button>
                                                       </div>
                                                   </div>
@@ -3802,8 +4253,23 @@ const loadAllDatabases = async () => {
                                                                   <IconPlay size={16} /> Reprendre le cycle
                                                               </button>
                                                           )}
-                                                          <button onClick={() => { if (window.confirm("Abandonner ce lot Pic Vert ?")) { setWoodpeckerState(null); localStorage.removeItem('chessWoodpecker_state'); } }} className="py-3 px-4 bg-slate-950 hover:bg-slate-800 text-slate-400 hover:text-rose-300 rounded-xl font-semibold text-xs border border-slate-800 transition">
-                                                              Nouveau lot
+                                                          <button
+                                                              onClick={() => {
+                                                                  if (pendingConfirm === 'reset_wp') {
+                                                                      setWoodpeckerState(null);
+                                                                      localStorage.removeItem('chessWoodpecker_state');
+                                                                      setPendingConfirm(null);
+                                                                  } else {
+                                                                      setPendingConfirm('reset_wp');
+                                                                  }
+                                                              }}
+                                                              className={`py-3 px-4 rounded-xl font-semibold text-xs border transition ${
+                                                                  pendingConfirm === 'reset_wp'
+                                                                      ? 'bg-rose-500/15 border-rose-500/50 text-rose-300'
+                                                                      : 'bg-slate-950 hover:bg-slate-800 text-slate-400 hover:text-rose-300 border-slate-800'
+                                                              }`}
+                                                          >
+                                                              {pendingConfirm === 'reset_wp' ? 'Confirmer ?' : 'Nouveau lot'}
                                                           </button>
                                                       </div>
                                                   </div>
@@ -3872,7 +4338,7 @@ const loadAllDatabases = async () => {
 
                           {/* ==================== ONGLET 3 : PROFIL & CHESS.COM ==================== */}
                           {homeTab === 'profile' && (
-                              <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
+                              <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start animate-view-fade">
                                   {/* Colonne gauche : Courbe Elo + Statistiques Thèmes */}
                                   <div className="lg:col-span-6 space-y-6">
                                       <div className="bg-slate-900/80 border border-slate-800 rounded-2xl p-5 sm:p-6 space-y-4">
@@ -3906,6 +4372,8 @@ const loadAllDatabases = async () => {
                                               </div>
                                           </div>
                                       </div>
+
+                                      <ActivityHeatmap />
 
                                       <div className="bg-slate-900/80 border border-slate-800 rounded-2xl p-5 sm:p-6 space-y-4">
                                           <div className="flex justify-between items-center">
@@ -4273,7 +4741,8 @@ const loadAllDatabases = async () => {
               const currentPuzzle = gameMode === 'woodpecker' ? woodpeckerPuzzles[currentPuzzleIdx] : dailyPuzzles[currentPuzzleIdx];
               if (!currentPuzzle) return null;
               const isBlackToPlay = currentPuzzle.color === 'b';
-              const currentTheme = BOARD_THEMES[boardTheme] || BOARD_THEMES.vert;
+              const currentTheme = BOARD_THEMES[boardTheme] || BOARD_THEMES.ardoise;
+              const checkTurn = (game && typeof game.in_check === 'function' && game.in_check()) ? game.turn() : null;
 
               const legalTargets = {};
               const canShowLegal = game && selectedSquare && !isAnimating && (
@@ -4297,6 +4766,9 @@ const loadAllDatabases = async () => {
               }
 
               const visualBoard = isBlackToPlay ? [...displayBoard].reverse().map(r => [...r].reverse()) : displayBoard;
+              const finalSolutionTo = (!isAnalysisActive && currentLine.length > 0 && historyIndex === currentLine.length)
+                  ? currentLine[currentLine.length - 1].substring(2, 4)
+                  : null;
 
               return (
                   <div
@@ -4312,8 +4784,33 @@ const loadAllDatabases = async () => {
                               const isDark = (r + c) % 2 === 1;
                               const isSelected = selectedSquare?.r === r && selectedSquare?.c === c;
                               const isDragged = ghostPiece?.originR === r && ghostPiece?.originC === c;
+                              const isDragHover = Boolean(ghostPiece && ghostPiece.hoverR === r && ghostPiece.hoverC === c);
                               const isLegal = Object.prototype.hasOwnProperty.call(legalTargets, alg);
                               const isLegalCapture = isLegal && legalTargets[alg];
+                              const isKingInCheck = (checkTurn === 'w' && charPiece === 'K') || (checkTurn === 'b' && charPiece === 'k');
+
+                              // Calcul du glissement animé fluide (150 ms)
+                              const isSlidingDest = Boolean(slideAnim && slideAnim.toAlg === alg && !isDragged);
+                              let slideStyle = undefined;
+                              if (isSlidingDest) {
+                                  const fromPos = algebraicToPos(slideAnim.fromAlg);
+                                  const fromVR = isBlackToPlay ? 7 - fromPos.r : fromPos.r;
+                                  const fromVC = isBlackToPlay ? 7 - fromPos.c : fromPos.c;
+                                  slideStyle = {
+                                      '--slide-x': `${(fromVC - visualC) * 100}%`,
+                                      '--slide-y': `${(fromVR - visualR) * 100}%`
+                                  };
+                              }
+
+                              // Pastille de verdict directement sur la case d'arrivée
+                              let verdictBadge = null;
+                              if (wrongMoveSquare === alg) {
+                                  verdictBadge = 'wrong';
+                              } else if (finalSolutionTo === alg && puzzleState === 'solved') {
+                                  verdictBadge = 'solved';
+                              } else if (finalSolutionTo === alg && puzzleState === 'failed' && !wrongMoveSquare && !isAnimating) {
+                                  verdictBadge = 'solution';
+                              }
 
                               let isLastMove = false;
                               const lineToUse = (puzzleState === 'playing' && !isAnalysisActive) ? currentPuzzle.moves : currentLine;
@@ -4332,13 +4829,21 @@ const loadAllDatabases = async () => {
                                   <div
                                       key={`${visualR}-${visualC}`}
                                       onPointerDown={(e) => handlePointerDown(e, r, c)}
-                                      className={`min-w-0 min-h-0 relative flex items-center justify-center ${bgClass} cursor-pointer`}
+                                      className={`min-w-0 min-h-0 relative flex items-center justify-center ${bgClass} cursor-pointer ${isSlidingDest ? 'z-30' : ''}`}
                                   >
+                                      {isKingInCheck && (
+                                          <div className="absolute inset-0 bg-[radial-gradient(circle,_rgba(239,68,68,0.88)_0%,_rgba(220,38,38,0.46)_52%,_transparent_76%)] pointer-events-none z-[5]" />
+                                      )}
+                                      {isDragHover && (
+                                          <div className="absolute inset-0 ring-2 ring-inset ring-white/75 pointer-events-none z-20" />
+                                      )}
                                       {charPiece && (
                                           <img
+                                              key={isSlidingDest ? `p-${alg}-${slideAnim.id}` : `p-${alg}`}
                                               src={getPieceUrl(pieceTheme, charPiece)}
                                               alt={charPiece}
-                                              className={`absolute inset-0 w-full h-full p-[4%] drop-shadow-sm z-10 ${isDragged ? 'opacity-25' : ''}`}
+                                              style={slideStyle}
+                                              className={`absolute inset-0 w-full h-full p-[4%] drop-shadow-sm z-10 ${isDragged ? 'opacity-25' : ''} ${isSlidingDest ? 'piece-sliding' : ''}`}
                                               draggable="false"
                                           />
                                       )}
@@ -4347,6 +4852,15 @@ const loadAllDatabases = async () => {
                                       )}
                                       {isLegalCapture && (
                                           <div className="absolute inset-[6%] rounded-full border-[3.5px] border-slate-950/30 pointer-events-none z-20" />
+                                      )}
+                                      {verdictBadge && (
+                                          <div className={`absolute top-0.5 right-0.5 w-4 h-4 sm:w-[18px] sm:h-[18px] rounded-full flex items-center justify-center shadow-md ring-1 ring-black/25 pointer-events-none z-20 animate-badge-pop ${
+                                              verdictBadge === 'solved'
+                                                  ? 'bg-emerald-500 text-slate-950'
+                                                  : (verdictBadge === 'wrong' ? 'bg-rose-500 text-white' : 'bg-amber-400 text-slate-950')
+                                          }`}>
+                                              {verdictBadge === 'wrong' ? <IconX size={11} /> : <IconCheck size={11} />}
+                                          </div>
                                       )}
                                       {visualC === 0 && (
                                           <span className={`absolute top-0.5 left-1 text-[9px] sm:text-[10px] font-mono font-semibold leading-none pointer-events-none ${isDark ? currentTheme.textD : currentTheme.textL}`}>
@@ -4705,16 +5219,26 @@ const loadAllDatabases = async () => {
                       onPointerLeave={handleGlobalPointerUp}
                   >
                       {/* ZONE HAUTE MOBILE : EN-TÊTE + PROGRESSION */}
-                      <div className="w-[min(100vw,calc(100dvh-190px))] mx-auto px-3 flex lg:hidden flex-col gap-2 shrink-0">
-                          <div className="flex justify-between items-center">
+                      <div className="w-[min(100vw,calc(100dvh-190px))] mx-auto px-3 flex lg:hidden flex-col gap-2 shrink-0 safe-top">
+                          <div className="flex justify-between items-center gap-2">
                               <button onClick={saveAndExitToHome} className="flex items-center gap-1.5 text-slate-300 hover:text-white font-semibold text-xs bg-slate-900 py-1.5 px-3 rounded-lg border border-slate-800">
                                   <IconArrowLeft size={15} /> Accueil
                               </button>
                               <span className="text-xs font-mono font-semibold text-slate-400">
                                   Elo <strong className="text-amber-400">{ratedState.elo}</strong>
                               </span>
-                              <div className={`text-sm font-mono font-bold px-2.5 py-1 bg-slate-900 rounded-lg border ${isCountdownUrgent ? 'text-rose-400 border-rose-500/40 animate-pulse' : 'text-slate-100 border-slate-800'}`}>
-                                  {formatTime(globalTime)}
+                              <div className="flex items-center gap-1.5">
+                                  <button
+                                      type="button"
+                                      onClick={toggleSound}
+                                      className="p-1.5 rounded-lg bg-slate-900 border border-slate-800 text-slate-400 hover:text-slate-100 transition"
+                                      title={soundEnabled ? "Couper le son" : "Activer le son"}
+                                  >
+                                      {soundEnabled ? <IconVolumeOn size={15} /> : <IconVolumeOff size={15} className="text-slate-500" />}
+                                  </button>
+                                  <div className={`text-sm font-mono font-bold px-2.5 py-1 bg-slate-900 rounded-lg border ${isCountdownUrgent ? 'text-rose-400 border-rose-500/40 animate-pulse' : 'text-slate-100 border-slate-800'}`}>
+                                      {formatTime(globalTime)}
+                                  </div>
                               </div>
                           </div>
                           {progressWidget}
@@ -4776,7 +5300,7 @@ const loadAllDatabases = async () => {
                       </div>
 
                       {/* ZONE BASSE MOBILE / COLONNE DROITE DESKTOP */}
-                      <div className="w-[min(100vw,calc(100dvh-190px))] lg:w-[390px] xl:w-[410px] mx-auto lg:mx-0 px-3 lg:px-0 pt-2 lg:pt-0 flex flex-col gap-2.5 shrink-0">
+                      <div className="w-[min(100vw,calc(100dvh-190px))] lg:w-[390px] xl:w-[410px] mx-auto lg:mx-0 px-3 lg:px-0 pt-2 lg:pt-0 flex flex-col gap-2.5 shrink-0 safe-bottom">
                           <div className="hidden lg:flex items-center justify-between bg-slate-900/90 p-3 rounded-xl border border-slate-800">
                               <button onClick={saveAndExitToHome} className="flex items-center gap-1.5 text-slate-300 hover:text-white font-semibold text-xs bg-slate-950 py-2 px-3 rounded-lg border border-slate-800 hover:border-slate-700 transition">
                                   <IconArrowLeft size={15} /> Pause / Accueil
@@ -4784,8 +5308,18 @@ const loadAllDatabases = async () => {
                               <div className="text-xs font-mono text-slate-400">
                                   Elo <strong className="text-amber-400 text-sm">{ratedState.elo}</strong>
                               </div>
-                              <div className={`text-base font-mono font-bold px-3 py-1.5 bg-slate-950 rounded-lg border ${isCountdownUrgent ? 'text-rose-400 border-rose-500/40 animate-pulse' : 'text-slate-100 border-slate-800'}`}>
-                                  {formatTime(globalTime)}
+                              <div className="flex items-center gap-1.5">
+                                  <button
+                                      type="button"
+                                      onClick={toggleSound}
+                                      className="p-2 rounded-lg bg-slate-950 border border-slate-800 hover:border-slate-700 text-slate-400 hover:text-slate-100 transition"
+                                      title={soundEnabled ? "Couper le son" : "Activer le son"}
+                                  >
+                                      {soundEnabled ? <IconVolumeOn size={15} /> : <IconVolumeOff size={15} className="text-slate-500" />}
+                                  </button>
+                                  <div className={`text-base font-mono font-bold px-3 py-1.5 bg-slate-950 rounded-lg border ${isCountdownUrgent ? 'text-rose-400 border-rose-500/40 animate-pulse' : 'text-slate-100 border-slate-800'}`}>
+                                      {formatTime(globalTime)}
+                                  </div>
                               </div>
                           </div>
 
@@ -4794,7 +5328,7 @@ const loadAllDatabases = async () => {
                           </div>
 
                           {puzzleState !== 'playing' && !(gameMode === 'routine' && routineSession?.phase === 1) && !(gameMode === 'rush' && rushState.mistakes < 3) && (
-                              <div className={`p-3 rounded-xl border space-y-1.5 ${puzzleState === 'solved' ? 'bg-emerald-950/25 border-emerald-500/30' : 'bg-rose-950/25 border-rose-500/30'}`}>
+                              <div className={`p-3 rounded-xl border space-y-1.5 animate-view-fade ${puzzleState === 'solved' ? 'bg-emerald-950/25 border-emerald-500/30' : 'bg-rose-950/25 border-rose-500/30'}`}>
                                   <div className="flex items-center justify-between gap-2">
                                       <div className={`flex items-center gap-1.5 text-sm font-bold ${puzzleState === 'solved' ? 'text-emerald-400' : 'text-rose-400'}`}>
                                           {puzzleState === 'solved' ? <IconCheck size={16} /> : <IconX size={16} />}
@@ -4833,7 +5367,7 @@ const loadAllDatabases = async () => {
                                           <span className="hidden lg:inline-block text-[10px] font-mono px-1.5 py-0.5 rounded bg-slate-950 border border-slate-800 text-slate-500">A</span>
                                       </button>
                                   ) : (
-                                      <div className="flex items-start justify-between gap-2 px-1">
+                                      <div className="flex items-start justify-between gap-2 px-1 animate-view-fade">
                                           <div className="min-w-0 flex-1 space-y-0.5">
                                               <div className="flex items-center gap-2">
                                                   <span className="text-[10px] uppercase tracking-wider font-semibold text-amber-400">Stockfish 10</span>
@@ -4901,11 +5435,24 @@ const loadAllDatabases = async () => {
           };
 
           return (
-           <div className="min-h-screen bg-slate-950 w-full [overflow-x:clip]">
+            <div className="min-h-screen bg-slate-950 w-full [overflow-x:clip]">
                 <SettingsModal />
                 {renderOnboardingModal()}
                 <div className="flex-1 min-w-0 relative w-full">
-                    {ghostPiece && <img src={getPieceUrl(pieceTheme, ghostPiece.piece)} alt="dragged" className="fixed pointer-events-none z-[100] w-16 h-16 drop-shadow-2xl" style={{left: ghostPiece.x, top: ghostPiece.y, transform: 'translate(-50%, -50%)'}} />}
+                    {ghostPiece && (
+                        <img
+                            src={getPieceUrl(pieceTheme, ghostPiece.piece)}
+                            alt="dragged"
+                            className="fixed pointer-events-none z-[100] drop-shadow-[0_12px_20px_rgba(0,0,0,0.55)]"
+                            style={{
+                                width: `${ghostPiece.size || 64}px`,
+                                height: `${ghostPiece.size || 64}px`,
+                                left: ghostPiece.x,
+                                top: ghostPiece.y,
+                                transform: 'translate(-50%, -50%)'
+                            }}
+                        />
+                    )}
                     {view === 'home' && renderHome()}
                     {view === 'playing' && renderPlaying()}
                     {view === 'summary' && renderSummary()}
