@@ -498,10 +498,28 @@
 
           const [calcGuardBypass, setCalcGuardBypass] = useState(false);
           const [scanStatus, setScanStatus] = useState({ scanning: false, text: '', progress: 0 });
-          const [gamesToScanCount, setGamesToScanCount] = useState(5);
-		  const [chessComCadenceFilter, setChessComCadenceFilter] = useState(
-              localStorage.getItem('tactic_cc_cadence') || 'rapid_only'
+
+          // Préférence : 'rapid' (6 Rapides), 'blitz' (6 Blitz), 'both' (3 Rapides + 3 Blitz)
+          const [playStylePref, setPlayStylePref] = useState(
+              localStorage.getItem('tactic_play_style') || 'rapid'
           );
+
+          // Mémorise les parties déjà passées dans Stockfish pour ne scanner que les nouvelles parties
+          const [scannedGameKeys, setScannedGameKeys] = useState(() => {
+              const s = localStorage.getItem('tactic_cc_scanned_games');
+              return s ? JSON.parse(s) : [];
+          });
+
+          // Fenêtre de première connexion ("Bonjour et Bienvenue !")
+          const [showOnboarding, setShowOnboarding] = useState(
+              () => !localStorage.getItem('tactic_onboarding_done')
+          );
+          const [onboardingTab, setOnboardingTab] = useState('chesscom');
+          const [onboardingManualElo, setOnboardingManualElo] = useState(
+              () => String(ratedState?.elo || 1900)
+          );
+          const [onboardingError, setOnboardingError] = useState('');
+          const [onboardingLoading, setOnboardingLoading] = useState(false);
 
           const getHistoryKey = (date) => `${date}_perso`;
 
@@ -827,25 +845,112 @@
           };
 
           // 5. CONNEXION CHESS.COM (CALIBRATION RAPIDE + SCANNER DE GAFFES)
+          const cleanChessComUsername = (raw) => {
+              if (!raw) return '';
+              let s = raw.trim();
+              if (s.includes('chess.com/')) {
+                  const parts = s.split('/').filter(Boolean);
+                  s = parts[parts.length - 1] || s;
+              }
+              return s.replace(/^@/, '').trim().toLowerCase();
+          };
+
+          const fetchWithTimeout = async (targetUrl, options = {}, timeoutMs = 12000) => {
+              const controller = new AbortController();
+              const timer = setTimeout(() => controller.abort(), timeoutMs);
+              try {
+                  return await fetch(targetUrl, { ...options, signal: controller.signal });
+              } finally {
+                  clearTimeout(timer);
+              }
+          };
+
+          // Requête blindée contre "Failed to fetch" (contourne le bug CORS 304 + relais de secours)
+          const fetchChessComJson = async (url) => {
+              const safeUrl = url.replace(/^http:\/\//i, 'https://');
+              const strategies = [
+                  () => fetchWithTimeout(safeUrl, { method: 'GET', mode: 'cors', cache: 'no-store', credentials: 'omit' }),
+                  async () => {
+                      await new Promise(r => setTimeout(r, 350));
+                      return fetchWithTimeout(safeUrl, { method: 'GET', mode: 'cors', credentials: 'omit' });
+                  },
+                  () => fetchWithTimeout(`https://api.allorigins.win/raw?url=${encodeURIComponent(safeUrl)}&t=${Date.now()}`, { method: 'GET', cache: 'no-store' }),
+                  () => fetchWithTimeout(`https://corsproxy.io/?url=${encodeURIComponent(safeUrl)}`, { method: 'GET', cache: 'no-store' })
+              ];
+
+              let lastErr = null;
+              for (let i = 0; i < strategies.length; i++) {
+                  try {
+                      const res = await strategies[i]();
+                      if (res.status === 404) {
+                          const nf = new Error("Pseudo Chess.com introuvable (vérifie l'orthographe).");
+                          nf.isNotFound = true;
+                          throw nf;
+                      }
+                      if (res.status === 429) {
+                          await new Promise(r => setTimeout(r, 800));
+                          continue;
+                      }
+                      if (!res.ok) {
+                          lastErr = new Error(`Chess.com indisponible (HTTP ${res.status})`);
+                          continue;
+                      }
+                      return await res.json();
+                  } catch (err) {
+                      if (err && err.isNotFound) throw err;
+                      lastErr = err;
+                  }
+              }
+              throw new Error(
+                  !navigator.onLine
+                      ? "Aucune connexion Internet détectée."
+                      : `Connexion à Chess.com impossible (${lastErr?.message || 'réseau bloqué'}). Réessaie dans quelques secondes.`
+              );
+          };
+
+          const getPreferredEloFromStats = (extractedStats, style) => {
+              if (!extractedStats) return null;
+              if (style === 'blitz') return extractedStats.blitz || extractedStats.rapid || null;
+              return extractedStats.rapid || extractedStats.blitz || null;
+          };
+
+          const getPlayStyleLabel = (style) => {
+              if (style === 'blitz') return '6 dernières Blitz';
+              if (style === 'both') return '3 Rapides + 3 Blitz';
+              return '6 dernières Rapides';
+          };
+
+          const parseClkToSeconds = (commentStr) => {
+              const m = commentStr.match(/\[%clk\s+(?:(\d+):)?(\d+):(\d+(?:\.\d+)?)\]/);
+              if (!m) return null;
+              const hrs = m[1] ? parseInt(m[1], 10) : 0;
+              const mins = parseInt(m[2], 10) || 0;
+              const secs = parseFloat(m[3]) || 0;
+              return hrs * 3600 + mins * 60 + secs;
+          };
+
           const extractPliesFromChessComPgn = (pgnText) => {
               if (!window.Chess || !pgnText) return [];
-              const body = pgnText
-                  .replace(/\[.*?\]\s*/g, ' ')
-                  .replace(/\{[^}]*\}/g, ' ')
-                  .replace(/\([^)]*\)/g, ' ')
-                  .replace(/\$\d+/g, ' ')
-                  .replace(/\d+\.+/g, ' ')
-                  .replace(/\b(1-0|0-1|1\/2-1\/2|\*)\b/g, ' ');
-              const tokens = body.trim().split(/\s+/).filter(Boolean);
+              const tokens = pgnText.match(/\{[^}]*\}|\([^)]*\)|\[[^\]]*\]|\$\d+|\d+\.+|1-0|0-1|1\/2-1\/2|\*|[^\s{}()\[\]]+/g) || [];
               const sim = new window.Chess();
               const plies = [];
-              for (let tok of tokens) {
+              for (const tok of tokens) {
+                  if (tok.startsWith('[') || tok.startsWith('(') || tok.startsWith('$')) continue;
+                  if (/^\d+\.+$/.test(tok)) continue;
+                  if (tok === '1-0' || tok === '0-1' || tok === '1/2-1/2' || tok === '*') break;
+                  if (tok.startsWith('{')) {
+                      if (plies.length > 0) {
+                          const clk = parseClkToSeconds(tok);
+                          if (clk !== null) plies[plies.length - 1].clkAfter = clk;
+                      }
+                      continue;
+                  }
                   const fenBefore = sim.fen();
                   const turn = sim.turn();
                   const mv = sim.move(tok);
                   if (!mv) break;
                   const uci = mv.from + mv.to + (mv.promotion ? mv.promotion : '');
-                  plies.push({ turn, fenBefore, moveUci: uci, moveSan: mv.san, fenAfter: sim.fen() });
+                  plies.push({ turn, fenBefore, moveUci: uci, moveSan: mv.san, fenAfter: sim.fen(), clkAfter: null });
               }
               return plies;
           };
@@ -894,14 +999,13 @@
           };
 
           const syncChessComStatsOnly = async (forceRecalibrate = false) => {
-              const cleanUser = chessComUser.trim().toLowerCase();
+              const cleanUser = cleanChessComUsername(chessComUser);
               if (!cleanUser || scanStatus.scanning) return;
+              setChessComUser(cleanUser);
               localStorage.setItem('tactic_chesscom_user', cleanUser);
-              setScanStatus({ scanning: true, text: 'Récupération de ton Elo Rapide Chess.com...', progress: 40 });
+              setScanStatus({ scanning: true, text: 'Récupération de ton Elo Chess.com...', progress: 40 });
               try {
-                  const statsRes = await fetch(`https://api.chess.com/pub/player/${cleanUser}/stats`);
-                  if (!statsRes.ok) throw new Error("Pseudo Chess.com introuvable.");
-                  const st = await statsRes.json();
+                  const st = await fetchChessComJson(`https://api.chess.com/pub/player/${encodeURIComponent(cleanUser)}/stats`);
                   const extractedStats = {
                       rapid: st.chess_rapid?.last?.rating || null,
                       blitz: st.chess_blitz?.last?.rating || null,
@@ -909,90 +1013,126 @@
                   };
                   setChessComStats(extractedStats);
                   localStorage.setItem('tactic_chesscom_stats', JSON.stringify(extractedStats));
-                  const refElo = extractedStats.rapid || extractedStats.blitz;
+                  const refElo = getPreferredEloFromStats(extractedStats, playStylePref);
                   if (refElo) {
                       applyChessComCalibration(refElo, forceRecalibrate);
                       setScanStatus({
                           scanning: false,
-                          text: `Elo Rapide Chess.com synchronisé (${refElo} Elo) !`,
+                          text: `Elo Chess.com synchronisé (${refElo} Elo) !`,
                           progress: 100
                       });
                   } else {
-                      setScanStatus({ scanning: false, text: 'Profil trouvé, mais aucun Elo Rapide/Blitz détecté.', progress: 100 });
+                      setScanStatus({ scanning: false, text: 'Profil trouvé, mais aucun Elo Rapide/Blitz actif.', progress: 100 });
                   }
               } catch (err) {
                   setScanStatus({ scanning: false, text: `Erreur : ${err.message}`, progress: 0 });
               }
           };
 
-          const syncAndAnalyzeChessCom = async () => {
-              const cleanUser = chessComUser.trim().toLowerCase();
+          const syncAndAnalyzeChessCom = async (opts = {}) => {
+              const {
+                  forceRescan = false,
+                  customUser = null,
+                  customStyle = null,
+                  calibrateNow = false,
+                  prefetchedStats = null
+              } = opts;
+
+              const cleanUser = cleanChessComUsername(customUser !== null ? customUser : chessComUser);
+              const activeStyle = customStyle || playStylePref || 'rapid';
               if (!cleanUser || scanStatus.scanning) return;
+
+              setChessComUser(cleanUser);
               localStorage.setItem('tactic_chesscom_user', cleanUser);
-              setScanStatus({ scanning: true, text: 'Connexion au profil Chess.com...', progress: 5 });
+              setPlayStylePref(activeStyle);
+              localStorage.setItem('tactic_play_style', activeStyle);
+              setScanStatus({ scanning: true, text: 'Connexion à Chess.com...', progress: 6 });
 
               let tempWorker = null;
               try {
-                  const statsRes = await fetch(`https://api.chess.com/pub/player/${cleanUser}/stats`);
-                  if (statsRes.ok) {
-                      const st = await statsRes.json();
-                      const extractedStats = {
+                  let extractedStats = prefetchedStats;
+                  if (!extractedStats) {
+                      const st = await fetchChessComJson(`https://api.chess.com/pub/player/${encodeURIComponent(cleanUser)}/stats`);
+                      extractedStats = {
                           rapid: st.chess_rapid?.last?.rating || null,
                           blitz: st.chess_blitz?.last?.rating || null,
                           bullet: st.chess_bullet?.last?.rating || null
                       };
-                      setChessComStats(extractedStats);
-                      localStorage.setItem('tactic_chesscom_stats', JSON.stringify(extractedStats));
-                      const refElo = extractedStats.rapid || extractedStats.blitz;
-                      if (refElo) applyChessComCalibration(refElo, false);
                   }
+                  setChessComStats(extractedStats);
+                  localStorage.setItem('tactic_chesscom_stats', JSON.stringify(extractedStats));
+                  const refElo = getPreferredEloFromStats(extractedStats, activeStyle);
+                  if (refElo) applyChessComCalibration(refElo, calibrateNow);
 
-                  const archRes = await fetch(`https://api.chess.com/pub/player/${cleanUser}/games/archives`);
-                  if (!archRes.ok) throw new Error("Pseudo Chess.com introuvable.");
-                  const archData = await archRes.json();
+                  const archData = await fetchChessComJson(`https://api.chess.com/pub/player/${encodeURIComponent(cleanUser)}/games/archives`);
                   const archives = archData.archives || [];
-                  if (archives.length === 0) throw new Error("Aucune partie publique trouvée.");
+                  if (archives.length === 0) throw new Error("Aucune partie publique trouvée sur ce compte.");
 
-                  // Cadences autorisées : jamais de bullet !
-                  const allowedClasses = chessComCadenceFilter === 'rapid_and_blitz_opening'
-                      ? ['rapid', 'daily', 'blitz']
-                      : ['rapid', 'daily'];
+                  // Quotas exacts : 6 Rapides, 6 Blitz, ou 3 Rapides + 3 Blitz
+                  const needRapid = activeStyle === 'rapid' ? 6 : (activeStyle === 'both' ? 3 : 0);
+                  const needBlitz = activeStyle === 'blitz' ? 6 : (activeStyle === 'both' ? 3 : 0);
 
-                  // On remonte jusqu'à 4 mois d'archives pour trouver assez de parties Rapides
-                  let collectedGames = [];
-                  for (let idx = archives.length - 1; idx >= Math.max(0, archives.length - 4); idx--) {
-                      const gRes = await fetch(archives[idx]);
-                      if (gRes.ok) {
-                          const gData = await gRes.json();
-                          const valid = (gData.games || []).filter(g =>
-                              g.rules === 'chess' &&
-                              g.pgn &&
-                              allowedClasses.includes(g.time_class)
-                          );
-                          collectedGames = [...collectedGames, ...valid.reverse()];
+                  let rapidGames = [];
+                  let blitzGames = [];
+                  const minIdx = Math.max(0, archives.length - 6);
+
+                  for (let idx = archives.length - 1; idx >= minIdx; idx--) {
+                      if (rapidGames.length >= needRapid && blitzGames.length >= needBlitz) break;
+                      if (idx < archives.length - 1) await new Promise(r => setTimeout(r, 150));
+
+                      setScanStatus({
+                          scanning: true,
+                          text: `Récupération des dernières parties (${getPlayStyleLabel(activeStyle)})...`,
+                          progress: 12
+                      });
+
+                      const gData = await fetchChessComJson(archives[idx]);
+                      const monthGames = [...(gData.games || [])]
+                          .filter(g => g.rules === 'chess' && g.pgn && (g.time_class === 'rapid' || g.time_class === 'blitz'))
+                          .sort((a, b) => (b.end_time || 0) - (a.end_time || 0));
+
+                      for (const g of monthGames) {
+                          if (g.time_class === 'rapid' && rapidGames.length < needRapid) {
+                              rapidGames.push(g);
+                          } else if (g.time_class === 'blitz' && blitzGames.length < needBlitz) {
+                              blitzGames.push(g);
+                          }
+                          if (rapidGames.length >= needRapid && blitzGames.length >= needBlitz) break;
                       }
-                      if (collectedGames.length >= gamesToScanCount) break;
                   }
 
-                  if (collectedGames.length === 0) {
-                      throw new Error(
-                          chessComCadenceFilter === 'rapid_only'
-                              ? "Aucune partie Rapide récente trouvée (essaie l'option Rapide + Blitz)."
-                              : "Aucune partie Rapide ou Blitz trouvée sur les 4 derniers mois."
-                      );
+                  const selectedWindowGames = [...rapidGames, ...blitzGames].sort((a, b) => (b.end_time || 0) - (a.end_time || 0));
+
+                  if (selectedWindowGames.length === 0) {
+                      throw new Error(`Aucune partie "${getPlayStyleLabel(activeStyle)}" trouvée sur les 6 derniers mois.`);
                   }
 
-                  const targetGames = collectedGames.slice(0, gamesToScanCount);
+                  // Ne scanne que les nouvelles parties non analysées
+                  const getGameKey = (g) => g.url || g.uuid || `${g.end_time}_${g.white?.username}_${g.black?.username}`;
+                  const scannedSet = forceRescan ? new Set() : new Set(scannedGameKeys);
+                  const gamesToAnalyze = selectedWindowGames.filter(g => !scannedSet.has(getGameKey(g)));
+
+                  if (gamesToAnalyze.length === 0) {
+                      setScanStatus({
+                          scanning: false,
+                          text: `Compte à jour : aucune nouvelle partie depuis ta dernière synchro (${selectedWindowGames.length} vérifiées).`,
+                          progress: 100
+                      });
+                      return;
+                  }
 
                   const blob = new Blob(["importScripts('https://cdnjs.cloudflare.com/ajax/libs/stockfish.js/10.0.2/stockfish.js');"], { type: 'application/javascript' });
                   tempWorker = new Worker(URL.createObjectURL(blob));
                   tempWorker.postMessage('uci');
+                  await new Promise(r => setTimeout(r, 250));
 
                   const newBlunders = [];
-                  for (let gIdx = 0; gIdx < targetGames.length; gIdx++) {
-                      const g = targetGames[gIdx];
+                  const newlyScannedKeys = [];
+
+                  for (let gIdx = 0; gIdx < gamesToAnalyze.length; gIdx++) {
+                      const g = gamesToAnalyze[gIdx];
                       const isBlitz = g.time_class === 'blitz';
-                      const cadenceLabel = isBlitz ? 'Blitz' : (g.time_class === 'daily' ? 'Différé' : 'Rapide');
+                      const cadenceLabel = isBlitz ? 'Blitz' : 'Rapide';
 
                       const isUserWhite = g.white?.username?.toLowerCase() === cleanUser;
                       const userColor = isUserWhite ? 'w' : 'b';
@@ -1002,15 +1142,17 @@
                       const plies = extractPliesFromChessComPgn(g.pgn);
 
                       let gameBlundersCount = 0;
-                      // En Blitz : arrêt au 22e coup (ply 44) pour exclure le zeitnot. En Rapide : jusqu'au 38e coup (ply 76).
-                      const maxPlies = Math.min(plies.length - 1, isBlitz ? 44 : 76);
+                      const maxPlies = Math.min(plies.length - 1, isBlitz ? 68 : 76);
 
                       for (let i = 12; i < maxPlies; i++) {
-                          if (plies[i].turn !== userColor || gameBlundersCount >= (isBlitz ? 2 : 3)) continue;
-                          const pct = Math.round(((gIdx + (i / Math.max(1, maxPlies))) / targetGames.length) * 90) + 8;
+                          if (plies[i].turn !== userColor || gameBlundersCount >= 3) continue;
+                          // En Blitz, ignore les coups joués avec moins de 12s à la pendule (zeitnot pur)
+                          if (isBlitz && plies[i].clkAfter !== null && plies[i].clkAfter < 12) continue;
+
+                          const pct = Math.round(((gIdx + (i / Math.max(1, maxPlies))) / gamesToAnalyze.length) * 84) + 14;
                           setScanStatus({
                               scanning: true,
-                              text: `[${cadenceLabel}] Partie ${gIdx + 1}/${targetGames.length} vs ${oppName} (coup ${Math.floor(i / 2) + 1})...`,
+                              text: `[${cadenceLabel}] Nouvelle partie ${gIdx + 1}/${gamesToAnalyze.length} vs ${oppName} (coup ${Math.floor(i / 2) + 1})...`,
                               progress: pct
                           });
 
@@ -1043,7 +1185,15 @@
                               gameBlundersCount++;
                           }
                       }
+                      newlyScannedKeys.push(getGameKey(g));
                   }
+
+                  setScannedGameKeys(prev => {
+                      const base = forceRescan ? [] : prev;
+                      const mergedKeys = Array.from(new Set([...base, ...newlyScannedKeys])).slice(-200);
+                      localStorage.setItem('tactic_cc_scanned_games', JSON.stringify(mergedKeys));
+                      return mergedKeys;
+                  });
 
                   setChessComPuzzles(prev => {
                       const map = new Map();
@@ -1053,15 +1203,86 @@
                       localStorage.setItem('tactic_chesscom_puzzles', JSON.stringify(merged));
                       return merged;
                   });
+
                   setScanStatus({
                       scanning: false,
-                      text: `Scan terminé (${targetGames.length} parties) : ${newBlunders.length} nouvelles gaffes !`,
+                      text: `Synchro réussie : ${gamesToAnalyze.length} nouvelle(s) partie(s) analysée(s), ${newBlunders.length} gaffe(s) détectée(s) !`,
                       progress: 100
                   });
               } catch (err) {
                   setScanStatus({ scanning: false, text: `Erreur : ${err.message}`, progress: 0 });
               } finally {
                   if (tempWorker) tempWorker.terminate();
+              }
+          };
+
+          const handlePlayStyleChange = (newStyle) => {
+              setPlayStylePref(newStyle);
+              localStorage.setItem('tactic_play_style', newStyle);
+          };
+
+          const handleOnboardingSubmit = async () => {
+              setOnboardingError('');
+
+              if (onboardingTab === 'manual') {
+                  const manualVal = parseInt(onboardingManualElo, 10);
+                  if (isNaN(manualVal) || manualVal < 400 || manualVal > 3200) {
+                      setOnboardingError("Merci d'indiquer un Elo compris entre 400 et 3200.");
+                      return;
+                  }
+                  setRatedState(prev => {
+                      const next = {
+                          ...prev,
+                          elo: manualVal,
+                          peakElo: Math.max(prev.peakElo || manualVal, manualVal),
+                          calibratedFromChessCom: false,
+                          lastDelta: null,
+                          history: [...(prev.history || []).slice(-39), manualVal]
+                      };
+                      localStorage.setItem('tactic_rated_state', JSON.stringify(next));
+                      return next;
+                  });
+                  localStorage.setItem('tactic_play_style', playStylePref);
+                  localStorage.setItem('tactic_onboarding_done', 'true');
+                  setShowOnboarding(false);
+                  return;
+              }
+
+              const cleanUser = cleanChessComUsername(chessComUser);
+              if (!cleanUser) {
+                  setOnboardingError("Entre ton pseudo Chess.com (ou choisis l'onglet Elo manuel).");
+                  return;
+              }
+
+              setOnboardingLoading(true);
+              try {
+                  const st = await fetchChessComJson(`https://api.chess.com/pub/player/${encodeURIComponent(cleanUser)}/stats`);
+                  const extractedStats = {
+                      rapid: st.chess_rapid?.last?.rating || null,
+                      blitz: st.chess_blitz?.last?.rating || null,
+                      bullet: st.chess_bullet?.last?.rating || null
+                  };
+                  const detectedElo = getPreferredEloFromStats(extractedStats, playStylePref);
+                  if (detectedElo) {
+                      applyChessComCalibration(detectedElo, true);
+                  }
+                  localStorage.setItem('tactic_chesscom_user', cleanUser);
+                  localStorage.setItem('tactic_play_style', playStylePref);
+                  localStorage.setItem('tactic_onboarding_done', 'true');
+                  setOnboardingLoading(false);
+                  setShowOnboarding(false);
+
+                  // Lance automatiquement l'import des 6 parties (6 Rapides, 6 Blitz ou 3+3)
+                  syncAndAnalyzeChessCom({
+                      forceRescan: false,
+                      customUser: cleanUser,
+                      customStyle: playStylePref,
+                      calibrateNow: true,
+                      prefetchedStats: extractedStats
+                  });
+              } catch (err) {
+                  setOnboardingLoading(false);
+                  setOnboardingError(err.message || "Impossible de vérifier ce compte Chess.com.");
               }
           };
 
@@ -2426,14 +2647,147 @@ const loadAllDatabases = async () => {
               </div>
           );
 
+          const renderOnboardingModal = () => {
+              if (!showOnboarding) return null;
+              return (
+                  <div className="fixed inset-0 bg-black/80 flex items-center justify-center z-[250] p-4 backdrop-blur-sm">
+                      <div className="bg-slate-800 p-5 sm:p-6 rounded-2xl w-full max-w-md border border-amber-500/40 shadow-2xl space-y-5 max-h-[92dvh] overflow-y-auto">
+                          <div className="text-center space-y-1.5">
+                              <span className="text-3xl">♟️</span>
+                              <h2 className="text-xl sm:text-2xl font-black text-amber-400 leading-snug">
+                                  Bonjour et Bienvenue !<br/>Quel est votre Elo ?
+                              </h2>
+                              <p className="text-xs text-slate-400">
+                                  Configure ton profil pour adapter automatiquement tes problèmes et importer tes parties.
+                              </p>
+                          </div>
+
+                          <div className="space-y-3">
+                              <div className="flex bg-slate-900 p-1 rounded-xl border border-slate-700">
+                                  <button
+                                      type="button"
+                                      onClick={() => { setOnboardingTab('chesscom'); setOnboardingError(''); }}
+                                      className={`flex-1 py-2 rounded-lg font-bold text-xs transition ${onboardingTab === 'chesscom' ? 'bg-emerald-500 text-slate-900 shadow' : 'text-slate-400'}`}
+                                  >
+                                      ♟️ Compte Chess.com
+                                  </button>
+                                  <button
+                                      type="button"
+                                      onClick={() => { setOnboardingTab('manual'); setOnboardingError(''); }}
+                                      className={`flex-1 py-2 rounded-lg font-bold text-xs transition ${onboardingTab === 'manual' ? 'bg-amber-500 text-slate-900 shadow' : 'text-slate-400'}`}
+                                  >
+                                      ✏️ Elo manuel
+                                  </button>
+                              </div>
+
+                              {onboardingTab === 'chesscom' ? (
+                                  <div className="bg-slate-900/80 p-3.5 rounded-xl border border-slate-700 space-y-2">
+                                      <label className="text-xs font-bold text-slate-300 block">
+                                          Ton pseudo Chess.com
+                                      </label>
+                                      <input
+                                          type="text"
+                                          value={chessComUser}
+                                          onChange={e => setChessComUser(e.target.value)}
+                                          placeholder="Ex : MagnusCarlsen"
+                                          className="w-full bg-slate-800 border border-slate-600 focus:border-emerald-400 rounded-xl px-3.5 py-2.5 text-sm font-bold text-white outline-none"
+                                      />
+                                      <p className="text-[11px] text-slate-400">
+                                          Ton Elo sera récupéré automatiquement et tes 6 dernières parties seront analysées par Stockfish.
+                                      </p>
+                                  </div>
+                              ) : (
+                                  <div className="bg-slate-900/80 p-3.5 rounded-xl border border-slate-700 space-y-2">
+                                      <label className="text-xs font-bold text-slate-300 block">
+                                          Renseigne ton Elo actuel
+                                      </label>
+                                      <input
+                                          type="number"
+                                          min="400"
+                                          max="3200"
+                                          step="10"
+                                          value={onboardingManualElo}
+                                          onChange={e => setOnboardingManualElo(e.target.value)}
+                                          placeholder="Ex : 1900"
+                                          className="w-full bg-slate-800 border border-slate-600 focus:border-amber-400 rounded-xl px-3.5 py-2.5 text-lg font-black text-amber-400 outline-none"
+                                      />
+                                      <p className="text-[11px] text-slate-400">
+                                          Tu pourras connecter un compte Chess.com plus tard à tout moment.
+                                      </p>
+                                  </div>
+                              )}
+                          </div>
+
+                          <div className="space-y-2">
+                              <label className="text-xs font-bold text-slate-300 uppercase tracking-wider block">
+                                  Tu joues principalement en :
+                              </label>
+                              <div className="grid grid-cols-3 gap-2">
+                                  {[
+                                      { key: 'rapid', title: '🐢 Rapide', desc: '6 dernières Rapides' },
+                                      { key: 'blitz', title: '⚡ Blitz', desc: '6 dernières Blitz' },
+                                      { key: 'both', title: '⚖️ Les 2', desc: '3 Rapides + 3 Blitz' }
+                                  ].map(opt => (
+                                      <button
+                                          key={opt.key}
+                                          type="button"
+                                          onClick={() => handlePlayStyleChange(opt.key)}
+                                          className={`p-2.5 rounded-xl border text-center transition flex flex-col items-center justify-center gap-1 ${
+                                              playStylePref === opt.key
+                                                  ? 'bg-indigo-600/30 border-indigo-400 text-white shadow-md'
+                                                  : 'bg-slate-900 border-slate-700 text-slate-400 hover:bg-slate-800'
+                                          }`}
+                                      >
+                                          <span className="font-black text-xs sm:text-sm">{opt.title}</span>
+                                          <span className="text-[10px] text-slate-300 leading-tight">{opt.desc}</span>
+                                      </button>
+                                  ))}
+                              </div>
+                          </div>
+
+                          {onboardingError && (
+                              <div className="p-3 rounded-xl bg-red-900/40 border border-red-500/50 text-xs text-red-200 font-semibold text-center">
+                                  {onboardingError}
+                              </div>
+                          )}
+
+                          <div className="space-y-2 pt-1">
+                              <button
+                                  type="button"
+                                  onClick={handleOnboardingSubmit}
+                                  disabled={onboardingLoading}
+                                  className="w-full py-3.5 bg-emerald-600 hover:bg-emerald-500 disabled:opacity-50 text-white rounded-xl font-black text-sm sm:text-base shadow-lg transition"
+                              >
+                                  {onboardingLoading
+                                      ? "Connexion à Chess.com..."
+                                      : (onboardingTab === 'chesscom'
+                                          ? `Connecter & Importer (${getPlayStyleLabel(playStylePref)})`
+                                          : "Valider mon profil & Démarrer")}
+                              </button>
+                              {localStorage.getItem('tactic_onboarding_done') && (
+                                  <button
+                                      type="button"
+                                      onClick={() => { setShowOnboarding(false); setOnboardingError(''); }}
+                                      className="w-full py-2 text-xs font-bold text-slate-400 hover:text-slate-200 transition"
+                                  >
+                                      Fermer sans modifier
+                                  </button>
+                              )}
+                          </div>
+                      </div>
+                  </div>
+              );
+          };
+
           const EloProfileBar = () => {
               const progressPct = Math.min(100, Math.max(4, ((ratedState.elo - 1800) / 200) * 100));
+              const hasSavedCCUser = Boolean(cleanChessComUsername(chessComUser));
               return (
-                  <div className="w-full bg-slate-800 p-3.5 rounded-xl border border-slate-700 shadow-md space-y-2">
-                      <div className="flex justify-between items-center">
+                  <div className="w-full bg-slate-800 p-3.5 rounded-xl border border-slate-700 shadow-md space-y-2.5">
+                      <div className="flex justify-between items-center gap-2">
                           <div>
                               <span className="text-[10px] uppercase tracking-wider font-bold text-slate-400 block">
-                                  Mon Elo Tactique {ratedState.calibratedFromChessCom ? '• ♟️ Calibré Chess.com' : '• Non calibré'}
+                                  Mon Elo Tactique {ratedState.calibratedFromChessCom ? `• ♟️ ${cleanChessComUsername(chessComUser)}` : '• Manuel'}
                               </span>
                               <div className="flex items-baseline gap-2">
                                   <span className="text-2xl font-black text-amber-400">{ratedState.elo}</span>
@@ -2442,24 +2796,47 @@ const loadAllDatabases = async () => {
                                           ({ratedState.lastDelta >= 0 ? `+${ratedState.lastDelta}` : ratedState.lastDelta})
                                       </span>
                                   )}
+                                  <span className="text-[11px] text-slate-500">Record {ratedState.peakElo}</span>
                               </div>
                           </div>
-                          <div className="text-right text-xs">
-                              <div className="text-slate-400">Record : <strong className="text-emerald-400">{ratedState.peakElo}</strong></div>
-                              {!ratedState.calibratedFromChessCom ? (
-                                  <button onClick={() => setGameMode('chesscom')} className="text-[11px] text-emerald-400 underline font-bold mt-0.5">
-                                      Lier mon Rapide Chess.com
+
+                          <div className="flex items-center gap-1.5 shrink-0">
+                              {hasSavedCCUser && (
+                                  <button
+                                      onClick={() => syncAndAnalyzeChessCom({ forceRescan: false })}
+                                      disabled={scanStatus.scanning}
+                                      title="Importer uniquement mes nouvelles parties jouées sur Chess.com"
+                                      className="px-2.5 py-1.5 bg-emerald-600/20 hover:bg-emerald-600/40 disabled:opacity-50 border border-emerald-500/40 text-emerald-300 rounded-lg text-[11px] font-bold transition"
+                                  >
+                                      {scanStatus.scanning ? '⏳ Sync...' : '🔄 Sync parties'}
                                   </button>
-                              ) : (
-                                  <span className="text-[11px] text-slate-500">
-                                      {ratedState.elo >= 2000 ? '🏆 Objectif 2000 atteint' : `Objectif 2000 : -${2000 - ratedState.elo} pts`}
-                                  </span>
                               )}
+                              <button
+                                  onClick={() => {
+                                      setOnboardingManualElo(String(ratedState.elo));
+                                      setOnboardingTab(hasSavedCCUser ? 'chesscom' : 'manual');
+                                      setOnboardingError('');
+                                      setShowOnboarding(true);
+                                  }}
+                                  className="px-2.5 py-1.5 bg-slate-900 hover:bg-slate-700 border border-slate-700 text-slate-300 rounded-lg text-[11px] font-bold transition"
+                              >
+                                  ⚙️ Profil
+                              </button>
                           </div>
                       </div>
+
                       <div className="w-full bg-slate-900 h-2 rounded-full overflow-hidden border border-slate-700/70">
                           <div className="bg-gradient-to-r from-amber-500 to-emerald-400 h-full transition-all" style={{ width: `${progressPct}%` }}></div>
                       </div>
+
+                      {scanStatus.scanning && (
+                          <div className="space-y-1 pt-0.5">
+                              <div className="text-[11px] text-indigo-300 font-semibold truncate">{scanStatus.text}</div>
+                              <div className="w-full bg-slate-900 h-1.5 rounded-full overflow-hidden">
+                                  <div className="bg-indigo-400 h-full transition-all" style={{ width: `${scanStatus.progress}%` }}></div>
+                              </div>
+                          </div>
+                      )}
                   </div>
               );
           };
@@ -2625,25 +3002,38 @@ const loadAllDatabases = async () => {
 
                         {gameMode === 'chesscom' && (
                             <div className="w-full bg-slate-800 p-5 rounded-2xl border border-emerald-500/40 shadow-xl space-y-4">
-                                <h2 className="text-xl font-black text-emerald-400">Connexion Chess.com</h2>
-                                <div className="flex gap-2">
-                                    <input type="text" value={chessComUser} onChange={e => setChessComUser(e.target.value)} placeholder="Ton pseudo Chess.com..." className="flex-1 bg-slate-900 border border-slate-700 rounded-xl px-3 py-2.5 text-sm font-bold text-white outline-none" />
-                                    <select value={gamesToScanCount} onChange={e => setGamesToScanCount(Number(e.target.value))} className="bg-slate-900 border border-slate-700 rounded-xl px-2 text-xs font-bold text-amber-400">
-                                        <option value={5}>5 parties</option>
-                                        <option value={10}>10 parties</option>
-                                    </select>
+                                <div className="flex justify-between items-center">
+                                    <h2 className="text-xl font-black text-emerald-400">Connexion Chess.com</h2>
+                                    <span className="text-[11px] font-mono text-slate-400">{scannedGameKeys.length} parties mémorisées</span>
                                 </div>
-								<select
-                                    value={chessComCadenceFilter}
-                                    onChange={e => {
-                                        setChessComCadenceFilter(e.target.value);
-                                        localStorage.setItem('tactic_cc_cadence', e.target.value);
-                                    }}
-                                    className="w-full bg-slate-900 border border-slate-700 rounded-xl p-2.5 text-xs font-bold text-emerald-300 outline-none"
-                                >
-                                    <option value="rapid_only">🐢 Rapide uniquement (Recommandé — réflexion pure)</option>
-                                    <option value="rapid_and_blitz_opening">⚡ Rapide + Blitz début de partie (coups 7–22, hors zeitnot)</option>
-                                </select>
+
+                                <input
+                                    type="text"
+                                    value={chessComUser}
+                                    onChange={e => setChessComUser(e.target.value)}
+                                    placeholder="Ton pseudo Chess.com..."
+                                    className="w-full bg-slate-900 border border-slate-700 rounded-xl px-3.5 py-2.5 text-sm font-bold text-white outline-none"
+                                />
+
+                                <div className="grid grid-cols-3 gap-1.5">
+                                    {[
+                                        { key: 'rapid', label: '🐢 6 Rapides' },
+                                        { key: 'blitz', label: '⚡ 6 Blitz' },
+                                        { key: 'both', label: '⚖️ 3 + 3' }
+                                    ].map(opt => (
+                                        <button
+                                            key={opt.key}
+                                            onClick={() => handlePlayStyleChange(opt.key)}
+                                            className={`py-2 px-1 rounded-xl font-bold text-xs border transition ${
+                                                playStylePref === opt.key
+                                                    ? 'bg-indigo-600 border-indigo-400 text-white'
+                                                    : 'bg-slate-900 border-slate-700 text-slate-400'
+                                            }`}
+                                        >
+                                            {opt.label}
+                                        </button>
+                                    ))}
+                                </div>
 
                                 {chessComStats && (
                                     <div className="grid grid-cols-3 gap-2 text-center bg-slate-900 p-2.5 rounded-xl border border-slate-700 text-xs">
@@ -2653,23 +3043,33 @@ const loadAllDatabases = async () => {
                                     </div>
                                 )}
 
-                                <div className="flex gap-2">
-                                    <button onClick={() => syncChessComStatsOnly(!ratedState.calibratedFromChessCom)} disabled={scanStatus.scanning || !chessComUser.trim()} className="flex-1 py-2.5 bg-slate-700 hover:bg-slate-600 disabled:opacity-50 text-amber-300 rounded-xl font-bold text-xs border border-slate-600 transition">
-                                        ⚡ Sync Elo Rapide
+                                <button
+                                    onClick={() => syncAndAnalyzeChessCom({ forceRescan: false })}
+                                    disabled={scanStatus.scanning || !chessComUser.trim()}
+                                    className="w-full py-3 bg-indigo-600 hover:bg-indigo-500 disabled:opacity-50 text-white rounded-xl font-bold text-xs sm:text-sm shadow-md transition"
+                                >
+                                    {scanStatus.scanning ? "Synchronisation en cours..." : `🔄 Synchroniser mes nouvelles parties (${getPlayStyleLabel(playStylePref)})`}
+                                </button>
+
+                                <div className="flex justify-between items-center text-[11px] text-slate-400 px-1">
+                                    <button
+                                        onClick={() => syncChessComStatsOnly(true)}
+                                        disabled={scanStatus.scanning || !chessComUser.trim()}
+                                        className="hover:text-amber-300 underline disabled:opacity-40"
+                                    >
+                                        Réaligner mon Elo sur Chess.com
                                     </button>
-                                    <button onClick={syncAndAnalyzeChessCom} disabled={scanStatus.scanning || !chessComUser.trim()} className="flex-[1.5] py-2.5 bg-indigo-600 hover:bg-indigo-500 disabled:opacity-50 text-white rounded-xl font-bold text-xs shadow-md transition">
-                                        {scanStatus.scanning ? "Scan Stockfish..." : "🔄 Importer mes gaffes"}
+                                    <button
+                                        onClick={() => syncAndAnalyzeChessCom({ forceRescan: true })}
+                                        disabled={scanStatus.scanning || !chessComUser.trim()}
+                                        className="hover:text-indigo-300 underline disabled:opacity-40"
+                                    >
+                                        Forcer la ré-analyse des 6
                                     </button>
                                 </div>
 
-                                {ratedState.calibratedFromChessCom && chessComStats?.rapid && chessComStats.rapid !== ratedState.elo && (
-                                    <button onClick={() => { if (window.confirm(`Réinitialiser ton Elo Tactique (${ratedState.elo}) sur ton Elo Rapide Chess.com actuel (${chessComStats.rapid}) ?`)) applyChessComCalibration(chessComStats.rapid, true); }} className="w-full text-[11px] text-slate-400 hover:text-amber-300 underline text-center">
-                                        Réaligner mon Elo Tactique sur mon Rapide Chess.com ({chessComStats.rapid})
-                                    </button>
-                                )}
-
                                 {scanStatus.text && (
-                                    <div className="space-y-1.5">
+                                    <div className="space-y-1.5 bg-slate-900/70 p-2.5 rounded-xl border border-slate-700/70">
                                         <p className="text-xs text-slate-300 text-center">{scanStatus.text}</p>
                                         {scanStatus.scanning && (
                                             <div className="w-full bg-slate-900 h-2 rounded-full overflow-hidden">
@@ -3679,6 +4079,7 @@ const loadAllDatabases = async () => {
           return (
             <div className="flex h-screen bg-slate-900 w-full overflow-hidden">
                 <SettingsModal />
+				{renderOnboardingModal()}
                 <div className="flex-1 overflow-y-auto relative w-full">
                     {ghostPiece && <img src={getPieceUrl(pieceTheme, ghostPiece.piece)} alt="dragged" className="fixed pointer-events-none z-[100] w-16 h-16 drop-shadow-2xl" style={{left: ghostPiece.x, top: ghostPiece.y, transform: 'translate(-50%, -50%)'}} />}
                     {view === 'home' && renderHome()}
