@@ -45,8 +45,11 @@
             font-family: 'Plus Jakarta Sans', -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif;
             margin: 0;
             padding: 0;
+            width: 100%;
+            max-width: 100vw;
             min-height: 100vh;
-            overscroll-behavior-y: contain;
+            overflow-x: hidden;
+            overscroll-behavior: none;
             -webkit-user-select: none;
             user-select: none;
             -webkit-font-smoothing: antialiased;
@@ -1319,11 +1322,43 @@
               }
           };
 
+          // Synchronise en continu la série de gaffes en cours avec toutes les gaffes non maîtrisées
+          useEffect(() => {
+              if (!chessComSession || chessComSession.status !== 'playing') return;
+              const puzzles = [...(chessComSession.puzzles || [])];
+              const results = [...(chessComSession.results || [])];
+              while (results.length < puzzles.length) results.push(null);
+
+              const masteredMap = new Map(chessComPuzzles.map(p => [p.id, Boolean(p.mastered)]));
+              let changed = false;
+
+              for (let i = 0; i < puzzles.length; i++) {
+                  if (results[i] === null && masteredMap.get(puzzles[i].id)) {
+                      results[i] = 'solved';
+                      changed = true;
+                  }
+              }
+
+              const existingIds = new Set(puzzles.map(p => p.id));
+              const missing = chessComPuzzles.filter(p => !p.mastered && !existingIds.has(p.id));
+              if (missing.length > 0) {
+                  puzzles.push(...missing);
+                  results.push(...Array(missing.length).fill(null));
+                  changed = true;
+              }
+
+              if (changed) {
+                  saveChessComSession({ ...chessComSession, puzzles, results });
+              }
+          }, [chessComPuzzles, chessComSession]);
+
           const startChessComSession = (onlyUnmastered = true) => {
               const source = onlyUnmastered ? chessComPuzzles.filter(p => !p.mastered) : chessComPuzzles;
               const list = source.length > 0 ? source : chessComPuzzles;
               if (list.length === 0) return;
-              const shuffled = shuffleArray(list, Date.now().toString()).slice(0, 15);
+              const shuffled = (onlyUnmastered && source.length > 0)
+                  ? shuffleArray(source, Date.now().toString())
+                  : shuffleArray(list, Date.now().toString()).slice(0, 15);
               const sess = {
                   status: 'playing',
                   puzzles: shuffled,
@@ -1340,7 +1375,11 @@
 
           const resumeChessComSession = () => {
               if (!chessComSession || !chessComSession.puzzles?.length) return;
-              const idx = Math.min(chessComSession.currentIndex || 0, chessComSession.puzzles.length - 1);
+              let idx = Math.min(chessComSession.currentIndex || 0, chessComSession.puzzles.length - 1);
+              if (chessComSession.results?.[idx] === 'solved') {
+                  const nextOpen = chessComSession.results.findIndex((r, i) => i >= idx && r === null);
+                  if (nextOpen !== -1) idx = nextOpen;
+              }
               clearLastEloDelta();
               setDailyPuzzles(chessComSession.puzzles);
               setGlobalTime(0);
@@ -2636,17 +2675,13 @@ const loadAllDatabases = async () => {
           };
 
           const [homeTab, setHomeTab] = useState('today');
-          const [activeModeCard, setActiveModeCard] = useState('themes');
+          const [activeModeCard, setActiveModeCard] = useState('routine');
 
-          // Synchronise automatiquement le mode actif avec l'onglet d'accueil consulté
+          // Synchronise automatiquement le mode sélectionné uniquement dans l'onglet Modes
           useEffect(() => {
               if (view !== 'home') return;
-              if (homeTab === 'today' && gameMode !== 'routine') {
-                  setGameMode('routine');
-              } else if (homeTab === 'modes' && gameMode !== activeModeCard) {
+              if (homeTab === 'modes' && gameMode !== activeModeCard) {
                   setGameMode(activeModeCard);
-              } else if (homeTab === 'profile' && gameMode !== 'chesscom') {
-                  setGameMode('chesscom');
               }
           }, [view, homeTab, activeModeCard, gameMode]);
 
@@ -3003,18 +3038,25 @@ const loadAllDatabases = async () => {
 
               const MODES_CATALOG = [
                   {
-                      key: 'themes',
-                      title: 'Thèmes Lichess',
-                      desc: 'Travail ciblé sur vos motifs faibles et coups tranquilles',
-                      Icon: IconLayers,
-                      badge: hasActiveThemes ? 'En cours' : null
+                      key: 'routine',
+                      title: 'Routine Objectif 2000',
+                      desc: 'Parcours guidé en 3 étapes : échauffement, calcul pur et finales',
+                      Icon: IconTarget,
+                      badge: hasActiveRoutine ? `Étape ${routineSession.phase}/3` : (doneToday ? 'Terminé' : null)
                   },
-                  {
+				  {
                       key: 'daily',
                       title: 'Classique 5 min',
                       desc: '5 problèmes quotidiens calibrés autour de votre Elo',
                       Icon: IconCalendar,
                       badge: isCompleted ? 'Terminé' : (isStarted ? 'En cours' : null)
+                  },
+                  {
+                      key: 'themes',
+                      title: 'Faiblesses',
+                      desc: 'Travail ciblé sur vos motifs faibles',
+                      Icon: IconLayers,
+                      badge: hasActiveThemes ? 'En cours' : null
                   },
                   {
                       key: 'woodpecker',
@@ -3055,7 +3097,7 @@ const loadAllDatabases = async () => {
                                   <div>
                                       <div className="flex items-center gap-2">
                                           <span className="font-bold text-base tracking-tight text-slate-100">Tac-Tic</span>
-                                          <span className="text-[10px] font-mono font-semibold px-1.5 py-0.5 rounded bg-slate-900 border border-slate-800 text-amber-400">2000</span>
+                                          <span className="text-[10px] font-mono font-semibold px-1.5 py-0.5 rounded bg-slate-900 border border-slate-800 text-amber-400">CHESS</span>
                                       </div>
                                   </div>
                               </div>
@@ -3151,7 +3193,7 @@ const loadAllDatabases = async () => {
                           {/* ==================== ONGLET 1 : AUJOURD'HUI ==================== */}
                           {homeTab === 'today' && (
                               <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
-                                  {/* Carte principale : Routine Objectif 2000 */}
+                                  {/* Colonne gauche : Routine Objectif 2000 */}
                                   <div className="lg:col-span-7 bg-slate-900/80 border border-slate-800 rounded-2xl p-5 sm:p-6 space-y-5">
                                       <div className="flex items-start justify-between gap-3">
                                           <div>
@@ -3265,38 +3307,94 @@ const loadAllDatabases = async () => {
                                       )}
                                   </div>
 
-                                  {/* Colonne secondaire : Progression Elo & Gaffes récentes */}
-                                  <div className="lg:col-span-5 space-y-4">
-                                      <div className="bg-slate-900/80 border border-slate-800 rounded-2xl p-5 space-y-3">
-                                          <div className="flex items-center justify-between">
+                                  {/* Colonne droite : Classique 5 Minutes & Gaffes Chess.com */}
+                                  <div className="lg:col-span-5 space-y-5">
+                                      {/* Carte 1 : Classique 5 Minutes */}
+                                      <div className="bg-slate-900/80 border border-slate-800 rounded-2xl p-5 space-y-4">
+                                          <div className="flex justify-between items-start gap-2">
                                               <div>
-                                                  <span className="text-[11px] font-semibold uppercase tracking-wider text-slate-400">Progression</span>
-                                                  <div className="flex items-baseline gap-2 mt-0.5">
-                                                      <span className="text-2xl font-mono font-bold text-slate-100">{ratedState.elo}</span>
-                                                      <span className="text-xs font-mono text-slate-400">/ 2000 Elo</span>
+                                                  <span className="text-[11px] font-semibold uppercase tracking-wider text-amber-400">Rendez-vous quotidien</span>
+                                                  <h2 className="text-lg font-bold text-slate-100 mt-0.5">Classique 5 Minutes</h2>
+                                              </div>
+                                              <span className="text-xs font-mono text-slate-400 shrink-0">~{dayTargetElo} Elo · Classé</span>
+                                          </div>
+
+                                          <div className="bg-slate-950/70 p-3.5 rounded-xl border border-slate-800 space-y-3">
+                                              <div className="flex justify-between items-center">
+                                                  <button onClick={() => setWeekOffset(w => w - 1)} className="p-1 hover:bg-slate-800 rounded-lg text-slate-400 transition"><IconArrowLeft size={17} /></button>
+                                                  <div className="text-center">
+                                                      <span className="text-xs font-semibold text-slate-200">{weekLabel}</span>
+                                                      {weekOffset !== 0 && (
+                                                          <button onClick={() => { setWeekOffset(0); setSelectedDate(toDateString(today)); }} className="block mx-auto text-[11px] text-amber-400 hover:underline mt-0.5">
+                                                              Revenir à aujourd'hui
+                                                          </button>
+                                                      )}
                                                   </div>
+                                                  <button onClick={() => setWeekOffset(w => w + 1)} className="p-1 hover:bg-slate-800 rounded-lg text-slate-400 transition"><IconArrowRight size={17} /></button>
                                               </div>
-                                              <div className="text-right">
-                                                  <span className="text-[11px] text-slate-400 block">Record</span>
-                                                  <span className="text-sm font-mono font-semibold text-amber-400">{ratedState.peakElo}</span>
+
+                                              <div className="flex justify-between">
+                                                  {weekDays.map((day) => {
+                                                      const loopHistDay = history[getHistoryKey(day.dateStr)];
+                                                      const loopDayIsStarted = loopHistDay !== undefined;
+                                                      const loopOffTimes = loopHistDay ? (loopHistDay.officialTimes || loopHistDay.times) : [];
+                                                      const loopDayIsCompleted = loopDayIsStarted && loopOffTimes.every(t => t !== null);
+                                                      const loopCurrentTimes = loopHistDay ? loopHistDay.times : [];
+                                                      const loopDayIsPerfect = loopDayIsCompleted && loopCurrentTimes.every(t => typeof t === 'number' || t === 'NA_solved' || (typeof t === 'string' && t.includes('_NA')));
+                                                      const isSelected = selectedDate === day.dateStr;
+
+                                                      let cls = "w-8 h-8 sm:w-9 sm:h-9 rounded-lg flex items-center justify-center font-semibold text-xs transition ";
+                                                      if (day.isFuture) cls += "bg-slate-900/50 text-slate-600 cursor-not-allowed border border-slate-800/60";
+                                                      else if (loopDayIsCompleted) cls += loopDayIsPerfect ? "bg-emerald-500/20 text-emerald-300 border border-emerald-500/40" : "bg-rose-500/20 text-rose-300 border border-rose-500/40";
+                                                      else if (loopDayIsStarted) cls += "bg-amber-500/20 text-amber-300 border border-amber-500/40";
+                                                      else cls += "bg-slate-900 text-slate-300 border border-slate-800 hover:border-slate-700";
+                                                      if (isSelected) cls += " ring-2 ring-amber-500";
+
+                                                      return (
+                                                          <button key={day.dateStr} disabled={day.isFuture} onClick={() => setSelectedDate(day.dateStr)} className={cls}>
+                                                              {day.initial}
+                                                          </button>
+                                                      );
+                                                  })}
                                               </div>
                                           </div>
 
-                                          <EloSparkline compact={true} />
-
-                                          <div className="flex items-center justify-between text-xs text-slate-400 pt-1 border-t border-slate-800/80">
-                                              <span>
-                                                  {ratedState.elo >= 2000
-                                                      ? "Objectif 2000 Elo atteint"
-                                                      : `Écart restant : ${2000 - ratedState.elo} points`}
-                                              </span>
-                                              <button onClick={() => setHomeTab('profile')} className="text-amber-400 hover:text-amber-300 font-semibold">
-                                                  Détails →
+                                          {isLoadingDB ? (
+                                              <div className="flex justify-center py-4"><div className="w-6 h-6 border-2 border-amber-500 border-t-transparent rounded-full animate-spin"></div></div>
+                                          ) : isStarted ? (
+                                              <div className="bg-slate-950/70 p-3.5 rounded-xl border border-slate-800 space-y-3">
+                                                  <div className="flex justify-between items-center">
+                                                      <span className="text-xs font-semibold text-slate-300">
+                                                          {isPerfect ? "5/5 résolus" : (isCompleted ? "Session terminée" : "Session en pause")}
+                                                      </span>
+                                                      <span className="text-xs font-mono text-slate-400">{selectedDate}</span>
+                                                  </div>
+                                                  <div className="grid grid-cols-5 gap-1.5">
+                                                      {currentTimes.map((t, i) => (
+                                                          <div key={i} className="bg-slate-900 border border-slate-800 rounded-lg py-1.5 text-center">
+                                                              <span className="text-[10px] text-slate-500 block">P{i + 1}</span>
+                                                              <span className={`text-xs font-mono font-semibold ${isFailedScore(t) ? 'text-rose-400' : (t === null ? 'text-slate-600' : 'text-emerald-400')}`}>
+                                                                  {t === null ? '--' : formatTime(t)}
+                                                              </span>
+                                                          </div>
+                                                      ))}
+                                                  </div>
+                                                  <button
+                                                      onClick={() => { setGameMode('daily'); startPlayingPhase(isCompleted); }}
+                                                      className={`w-full py-2.5 rounded-xl font-bold text-xs sm:text-sm transition flex justify-center items-center gap-2 ${isCompleted ? 'bg-slate-800 hover:bg-slate-700 text-slate-100 border border-slate-700' : 'bg-amber-500 hover:bg-amber-400 text-slate-950'}`}
+                                                  >
+                                                      <IconPlay size={15} /> {isCompleted ? (isPerfect ? "Revoir la série (hors Elo)" : "Corriger mes erreurs (hors Elo)") : "Reprendre la session"}
+                                                  </button>
+                                              </div>
+                                          ) : (
+                                              <button onClick={() => { setGameMode('daily'); startPlayingPhase(false); }} className="w-full py-3 bg-amber-500 hover:bg-amber-400 text-slate-950 rounded-xl font-bold text-xs sm:text-sm transition flex justify-center items-center gap-2">
+                                                  <IconPlay size={16} /> Démarrer les 5 problèmes du jour
                                               </button>
-                                          </div>
+                                          )}
                                       </div>
 
-                                      <div className="bg-slate-900/80 border border-slate-800 rounded-2xl p-5 space-y-3">
+                                      {/* Carte 2 : Gaffes Chess.com (compteur cohérent + carrés visibles) */}
+                                      <div className="bg-slate-900/80 border border-slate-800 rounded-2xl p-5 space-y-3.5">
                                           <div className="flex items-center justify-between">
                                               <span className="text-xs font-semibold text-slate-200 flex items-center gap-2">
                                                   <IconShield size={15} className="text-amber-400" /> Gaffes Chess.com
@@ -3305,28 +3403,54 @@ const loadAllDatabases = async () => {
                                                   {unmasteredCount} à corriger
                                               </span>
                                           </div>
-                                          <p className="text-xs text-slate-400 leading-relaxed">
-                                              {unmasteredCount > 0
-                                                  ? `Vous avez ${unmasteredCount} position(s) issue(s) de vos parties en attente de correction.`
-                                                  : (hasSavedCCUser
-                                                      ? "Toutes vos gaffes importées ont été corrigées. Synchronisez vos nouvelles parties après avoir joué."
-                                                      : "Connectez votre compte Chess.com pour transformer vos erreurs de partie en exercices.")}
-                                          </p>
-                                          {unmasteredCount > 0 ? (
-                                              <button
-                                                  onClick={() => { setHomeTab('profile'); setGameMode('chesscom'); hasActiveCC ? resumeChessComSession() : startChessComSession(true); }}
-                                                  className="w-full py-2.5 bg-slate-800 hover:bg-slate-700 text-slate-100 rounded-xl font-semibold text-xs border border-slate-700 transition"
-                                              >
-                                                  Corriger mes gaffes maintenant
-                                              </button>
+
+                                          {hasActiveCC ? (
+                                              <div className="bg-slate-950/70 p-3.5 rounded-xl border border-slate-800 space-y-3">
+                                                  <div className="flex justify-between items-center text-xs">
+                                                      <span className="font-semibold text-slate-200">Session de correction en cours</span>
+                                                      <span className="font-mono text-slate-400">{(chessComSession.currentIndex || 0) + 1}/{chessComSession.puzzles?.length}</span>
+                                                  </div>
+                                                  {renderMiniSquares(chessComSession.results)}
+                                                  <div className="flex gap-2">
+                                                      <button onClick={() => { setGameMode('chesscom'); resumeChessComSession(); }} className="flex-1 py-2.5 bg-amber-500 hover:bg-amber-400 text-slate-950 rounded-xl font-bold text-xs transition flex justify-center items-center gap-1.5">
+                                                          <IconPlay size={14} /> Reprendre
+                                                      </button>
+                                                      <button onClick={() => saveChessComSession(null)} className="py-2.5 px-3 bg-slate-900 hover:bg-slate-800 text-slate-400 rounded-xl font-semibold text-xs border border-slate-800 transition">
+                                                          Réinitialiser
+                                                      </button>
+                                                  </div>
+                                              </div>
+                                          ) : unmasteredCount > 0 ? (
+                                              <div className="space-y-3">
+                                                  <div className="bg-slate-950/70 p-3.5 rounded-xl border border-slate-800 space-y-2.5">
+                                                      <div className="flex justify-between items-center text-[11px] text-slate-400">
+                                                          <span>Positions en attente</span>
+                                                          <span className="font-mono">{unmasteredCount} / {chessComPuzzles.length} total</span>
+                                                      </div>
+                                                      {renderMiniSquares(Array(unmasteredCount).fill(null))}
+                                                  </div>
+                                                  <button
+                                                      onClick={() => { setGameMode('chesscom'); startChessComSession(true); }}
+                                                      className="w-full py-3 bg-amber-500 hover:bg-amber-400 text-slate-950 rounded-xl font-bold text-xs sm:text-sm transition flex items-center justify-center gap-2"
+                                                  >
+                                                      <IconPlay size={15} /> Corriger mes gaffes ({unmasteredCount})
+                                                  </button>
+                                              </div>
                                           ) : (
-                                              <button
-                                                  onClick={() => hasSavedCCUser ? syncAndAnalyzeChessCom({ forceRescan: false }) : setHomeTab('profile')}
-                                                  disabled={scanStatus.scanning}
-                                                  className="w-full py-2.5 bg-slate-800 hover:bg-slate-700 disabled:opacity-40 text-slate-200 rounded-xl font-semibold text-xs border border-slate-700 transition"
-                                              >
-                                                  {hasSavedCCUser ? "Synchroniser mes dernières parties" : "Configurer Chess.com"}
-                                              </button>
+                                              <div className="space-y-3">
+                                                  <p className="text-xs text-slate-400 leading-relaxed">
+                                                      {hasSavedCCUser
+                                                          ? "Toutes vos gaffes importées ont été corrigées. Synchronisez vos nouvelles parties après avoir joué."
+                                                          : "Connectez votre compte Chess.com pour transformer vos erreurs de partie en exercices."}
+                                                  </p>
+                                                  <button
+                                                      onClick={() => hasSavedCCUser ? syncAndAnalyzeChessCom({ forceRescan: false }) : setHomeTab('profile')}
+                                                      disabled={scanStatus.scanning}
+                                                      className="w-full py-2.5 bg-slate-800 hover:bg-slate-700 disabled:opacity-40 text-slate-200 rounded-xl font-semibold text-xs border border-slate-700 transition"
+                                                  >
+                                                      {hasSavedCCUser ? "Synchroniser mes dernières parties" : "Configurer Chess.com"}
+                                                  </button>
+                                              </div>
                                           )}
                                       </div>
                                   </div>
@@ -3371,18 +3495,132 @@ const loadAllDatabases = async () => {
 
                                   {/* Panneau de configuration du mode sélectionné */}
                                   <div className="lg:col-span-7 bg-slate-900/80 border border-slate-800 rounded-2xl p-5 sm:p-6">
-                                      {activeModeCard === 'themes' && (
+                                      {activeModeCard === 'routine' && (
+                                          <div className="space-y-5">
+                                              <div className="flex items-start justify-between gap-3">
+                                                  <div>
+                                                      <span className="text-[11px] font-semibold uppercase tracking-wider text-amber-400">Entraînement structuré</span>
+                                                      <h2 className="text-xl font-bold text-slate-100 mt-0.5">Routine Objectif 2000</h2>
+                                                  </div>
+                                                  <div className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full bg-slate-950 border border-slate-800 text-xs font-medium text-slate-300">
+                                                      <IconFlame size={14} className="text-amber-400" />
+                                                      <span className="font-mono font-bold text-slate-100">{routineConfig.streak}</span> j
+                                                  </div>
+                                              </div>
+
+                                              {hasActiveRoutine ? (
+                                                  <div className="bg-slate-950/80 p-4 sm:p-5 rounded-xl border border-slate-800 space-y-4">
+                                                      <div className="flex justify-between items-center">
+                                                          <span className="text-xs font-semibold text-amber-400">
+                                                              Séance en cours ({routineSession.duration} min)
+                                                          </span>
+                                                          <span className="text-xs font-mono text-slate-400">
+                                                              {routineSession.phase === 1 && `Étape 1/3 · ${formatTime(routineSession.warmupRemaining || 180)}`}
+                                                              {routineSession.phase === 2 && `Étape 2/3 · ${(routineSession.currentIndex || 0) + 1}/${routineSession.phase2Puzzles?.length}`}
+                                                              {routineSession.phase === 3 && `Étape 3/3 · ${(routineSession.currentIndex || 0) + 1}/${routineSession.phase3Puzzles?.length}`}
+                                                          </span>
+                                                      </div>
+
+                                                      <div className="text-sm font-medium text-slate-200">
+                                                          {routineSession.phase === 1 && `Échauffement tactique (${routineSession.warmupScore || 0} résolus)`}
+                                                          {routineSession.phase === 2 && `Calcul profond sans limite de temps`}
+                                                          {routineSession.phase === 3 && `Gaffes personnelles & finales ciblées`}
+                                                      </div>
+
+                                                      {routineSession.phase >= 2 && (
+                                                          <div className="space-y-1.5">
+                                                              <div className="text-[11px] text-slate-500 font-medium">Calcul profond</div>
+                                                              {renderMiniSquares(routineSession.calcResults)}
+                                                          </div>
+                                                      )}
+                                                      {routineSession.phase === 3 && (
+                                                          <div className="space-y-1.5">
+                                                              <div className="text-[11px] text-slate-500 font-medium">Ciblé & Finales</div>
+                                                              {renderMiniSquares(routineSession.techResults)}
+                                                          </div>
+                                                      )}
+
+                                                      <div className="pt-1 flex flex-col sm:flex-row gap-2.5">
+                                                          <button
+                                                              onClick={() => { setGameMode('routine'); resumeGuidedRoutine(); }}
+                                                              className="flex-1 py-3 px-4 bg-amber-500 hover:bg-amber-400 text-slate-950 rounded-xl font-bold text-sm transition flex items-center justify-center gap-2"
+                                                          >
+                                                              <IconPlay size={16} /> Reprendre la séance
+                                                          </button>
+                                                          <button
+                                                              onClick={() => { if (window.confirm("Réinitialiser la séance en cours ?")) saveRoutineSession(null); }}
+                                                              className="py-3 px-4 bg-slate-900 hover:bg-slate-800 text-slate-400 hover:text-rose-300 rounded-xl font-semibold text-xs border border-slate-800 transition"
+                                                          >
+                                                              Réinitialiser
+                                                          </button>
+                                                      </div>
+                                                  </div>
+                                              ) : (
+                                                  <>
+                                                      <div className="flex bg-slate-950 p-1 rounded-xl border border-slate-800">
+                                                          {[30, 45].map(min => (
+                                                              <button
+                                                                  key={min}
+                                                                  onClick={() => {
+                                                                      const u = { ...routineConfig, duration: min };
+                                                                      setRoutineConfig(u);
+                                                                      localStorage.setItem('tactic_routine_meta', JSON.stringify(u));
+                                                                  }}
+                                                                  className={`flex-1 py-2 rounded-lg font-semibold text-xs transition ${
+                                                                      routineConfig.duration === min ? 'bg-slate-800 text-slate-100 border border-slate-700' : 'text-slate-400 hover:text-slate-200'
+                                                                  }`}
+                                                              >
+                                                                  Format {min} minutes
+                                                              </button>
+                                                          ))}
+                                                      </div>
+
+                                                      <div className="divide-y divide-slate-800/80 bg-slate-950/60 rounded-xl border border-slate-800 px-4">
+                                                          <div className="py-3.5 flex items-start justify-between gap-4">
+                                                              <div>
+                                                                  <div className="text-xs font-semibold text-slate-200">1. Échauffement visuel</div>
+                                                                  <div className="text-xs text-slate-400 mt-0.5">Reconnaissance rapide autour de {Math.max(600, ratedState.elo - 220)} Elo · Hors classement</div>
+                                                              </div>
+                                                              <span className="text-xs font-mono text-slate-400 shrink-0">3 min</span>
+                                                          </div>
+                                                          <div className="py-3.5 flex items-start justify-between gap-4">
+                                                              <div>
+                                                                  <div className="text-xs font-semibold text-slate-200">2. Calcul profond</div>
+                                                                  <div className="text-xs text-slate-400 mt-0.5">Positions {ratedState.elo + 120} Elo · Réflexion min. 15s · Impact Elo</div>
+                                                              </div>
+                                                              <span className="text-xs font-mono text-slate-400 shrink-0">{routineConfig.duration === 45 ? '7' : '5'} prob.</span>
+                                                          </div>
+                                                          <div className="py-3.5 flex items-start justify-between gap-4">
+                                                              <div>
+                                                                  <div className="text-xs font-semibold text-slate-200">3. Gaffes & Finales techniques</div>
+                                                                  <div className="text-xs text-slate-400 mt-0.5">Vos erreurs Chess.com ({unmasteredCount} en file) et motifs faibles</div>
+                                                              </div>
+                                                              <span className="text-xs font-mono text-slate-400 shrink-0">{routineConfig.duration === 45 ? '5' : '4'} prob.</span>
+                                                          </div>
+                                                      </div>
+
+                                                      <button
+                                                          onClick={() => { setGameMode('routine'); startGuidedRoutine(); }}
+                                                          className="w-full py-3.5 bg-amber-500 hover:bg-amber-400 text-slate-950 rounded-xl font-bold text-sm transition flex items-center justify-center gap-2"
+                                                      >
+                                                          <IconPlay size={17} /> {doneToday ? "Lancer une séance supplémentaire" : "Démarrer la séance du jour"}
+                                                      </button>
+                                                  </>
+                                              )}
+                                          </div>
+                                      )}
+									  {activeModeCard === 'themes' && (
                                           <div className="space-y-5">
                                               <div className="flex justify-between items-start">
                                                   <div>
                                                       <span className="text-[11px] font-semibold uppercase tracking-wider text-amber-400">Entraînement thématique</span>
-                                                      <h2 className="text-xl font-bold text-slate-100 mt-0.5">Thèmes Lichess</h2>
+                                                      <h2 className="text-xl font-bold text-slate-100 mt-0.5">Faiblesses</h2>
                                                   </div>
                                                   <span className="text-xs font-mono text-slate-400">~{ratedState.elo} Elo · Classé</span>
                                               </div>
 
                                               <div className="bg-slate-950/70 p-3.5 rounded-xl border border-slate-800 space-y-2">
-                                                  <span className="text-[11px] font-semibold text-slate-400 uppercase tracking-wider block">Priorités détectées</span>
+                                                  <span className="text-[11px] font-semibold text-slate-400 uppercase tracking-wider block">Faiblesses détectées</span>
                                                   <div className="flex flex-wrap gap-1.5">
                                                       {weakList.map(t => (
                                                           <span key={t} className="px-2.5 py-1 bg-rose-500/10 border border-rose-500/25 text-rose-300 rounded-lg text-xs font-medium">
@@ -3413,7 +3651,7 @@ const loadAllDatabases = async () => {
                                                       <div>
                                                           <label className="text-xs font-semibold text-slate-400 mb-2 block">Sélectionner un motif ou un pack</label>
                                                           <select value={selectedThemeKey} onChange={e => setSelectedThemeKey(e.target.value)} className="w-full bg-slate-950 border border-slate-800 focus:border-amber-500 rounded-xl p-3 text-sm font-medium text-slate-100 outline-none">
-                                                              <option value="weak">Mes points faibles automatiques</option>
+                                                              <option value="weak">Mes points faibles</option>
                                                               <option value="palier2000">Pack Palier 2000 (Coups tranquilles, Défense, Sacrifices)</option>
                                                               <option value="finales">Pack Finales Pratiques (Tours, Pions, Pièces mineures)</option>
                                                               {Object.entries(THEME_LABELS).map(([k, v]) => (
@@ -3786,7 +4024,11 @@ const loadAllDatabases = async () => {
                                           </div>
                                       )}
 
-                                      <div className="pt-2 border-t border-slate-800/80">
+                                      <div className="pt-2 border-t border-slate-800/80 space-y-3">
+                                          <div className="flex items-center justify-between text-xs">
+                                              <span className="font-semibold text-slate-300">File de correction</span>
+                                              <span className="font-mono text-amber-400">{unmasteredCount} à corriger / {chessComPuzzles.length} total</span>
+                                          </div>
                                           {hasActiveCC ? (
                                               <div className="bg-slate-950/70 p-4 rounded-xl border border-slate-800 space-y-3">
                                                   <div className="flex justify-between items-center text-xs">
@@ -3799,18 +4041,25 @@ const loadAllDatabases = async () => {
                                                           <IconPlay size={15} /> Reprendre
                                                       </button>
                                                       <button onClick={() => saveChessComSession(null)} className="py-3 px-3.5 bg-slate-900 hover:bg-slate-800 text-slate-400 rounded-xl font-semibold text-xs border border-slate-800 transition">
-                                                          Nouvelle série
+                                                          Réinitialiser
                                                       </button>
                                                   </div>
                                               </div>
                                           ) : (
-                                              <button
-                                                  onClick={() => { setGameMode('chesscom'); startChessComSession(unmasteredCount > 0); }}
-                                                  disabled={chessComPuzzles.length === 0}
-                                                  className="w-full py-3.5 bg-amber-500 hover:bg-amber-400 disabled:opacity-35 text-slate-950 rounded-xl font-bold text-sm transition flex items-center justify-center gap-2"
-                                              >
-                                                  <IconPlay size={16} /> Corriger mes gaffes ({unmasteredCount} à maîtriser / {chessComPuzzles.length} total)
-                                              </button>
+                                              <div className="space-y-3">
+                                                  {unmasteredCount > 0 && (
+                                                      <div className="bg-slate-950/70 p-3.5 rounded-xl border border-slate-800">
+                                                          {renderMiniSquares(Array(unmasteredCount).fill(null))}
+                                                      </div>
+                                                  )}
+                                                  <button
+                                                      onClick={() => { setGameMode('chesscom'); startChessComSession(unmasteredCount > 0); }}
+                                                      disabled={chessComPuzzles.length === 0}
+                                                      className="w-full py-3.5 bg-amber-500 hover:bg-amber-400 disabled:opacity-35 text-slate-950 rounded-xl font-bold text-sm transition flex items-center justify-center gap-2"
+                                                  >
+                                                      <IconPlay size={16} /> {unmasteredCount > 0 ? `Corriger mes gaffes (${unmasteredCount})` : `Rejouer mes gaffes maîtrisées (${chessComPuzzles.length})`}
+                                                  </button>
+                                              </div>
                                           )}
                                       </div>
                                   </div>
@@ -4021,7 +4270,6 @@ const loadAllDatabases = async () => {
               const isBlackToPlay = currentPuzzle.color === 'b';
               const currentTheme = BOARD_THEMES[boardTheme] || BOARD_THEMES.vert;
 
-              // Calcul des coups légaux pour la pièce sélectionnée (points & anneaux de capture)
               const legalTargets = {};
               const canShowLegal = game && selectedSquare && !isAnimating && (
                   isAnalysisActive || (puzzleState === 'playing' && !isPaused && historyIndex === maxHistoryIndex)
@@ -4046,64 +4294,69 @@ const loadAllDatabases = async () => {
               const visualBoard = isBlackToPlay ? [...displayBoard].reverse().map(r => [...r].reverse()) : displayBoard;
 
               return (
-                  <div ref={boardRef} className="w-full h-full flex flex-col border border-slate-800 rounded-lg overflow-hidden shadow-2xl relative touch-none select-none bg-slate-900">
-                      {visualBoard.map((row, visualR) => (
-                          <div key={visualR} className="flex flex-1 w-full">
-                              {row.map((charPiece, visualC) => {
-                                  const r = isBlackToPlay ? 7 - visualR : visualR;
-                                  const c = isBlackToPlay ? 7 - visualC : visualC;
-                                  const alg = posToAlgebraic(r, c);
+                  <div
+                      ref={boardRef}
+                      className="w-full h-full grid grid-cols-8 grid-rows-8 border-0 lg:border lg:border-slate-800 rounded-none lg:rounded-xl overflow-hidden shadow-2xl relative touch-none select-none"
+                  >
+                      {visualBoard.map((row, visualR) =>
+                          row.map((charPiece, visualC) => {
+                              const r = isBlackToPlay ? 7 - visualR : visualR;
+                              const c = isBlackToPlay ? 7 - visualC : visualC;
+                              const alg = posToAlgebraic(r, c);
 
-                                  const isDark = (r + c) % 2 === 1;
-                                  const isSelected = selectedSquare?.r === r && selectedSquare?.c === c;
-                                  const isDragged = ghostPiece?.originR === r && ghostPiece?.originC === c;
-                                  const isLegal = Object.prototype.hasOwnProperty.call(legalTargets, alg);
-                                  const isLegalCapture = isLegal && legalTargets[alg];
+                              const isDark = (r + c) % 2 === 1;
+                              const isSelected = selectedSquare?.r === r && selectedSquare?.c === c;
+                              const isDragged = ghostPiece?.originR === r && ghostPiece?.originC === c;
+                              const isLegal = Object.prototype.hasOwnProperty.call(legalTargets, alg);
+                              const isLegalCapture = isLegal && legalTargets[alg];
 
-                                  let isLastMove = false;
-                                  const lineToUse = (puzzleState === 'playing' && !isAnalysisActive) ? currentPuzzle.moves : currentLine;
-                                  if (historyIndex > 0 && lineToUse[historyIndex - 1]) {
-                                      const lastM = lineToUse[historyIndex - 1];
-                                      const from = algebraicToPos(lastM.substring(0, 2));
-                                      const to = algebraicToPos(lastM.substring(2, 4));
-                                      if ((r === from.r && c === from.c) || (r === to.r && c === to.c)) isLastMove = true;
-                                  }
+                              let isLastMove = false;
+                              const lineToUse = (puzzleState === 'playing' && !isAnalysisActive) ? currentPuzzle.moves : currentLine;
+                              if (historyIndex > 0 && lineToUse[historyIndex - 1]) {
+                                  const lastM = lineToUse[historyIndex - 1];
+                                  const from = algebraicToPos(lastM.substring(0, 2));
+                                  const to = algebraicToPos(lastM.substring(2, 4));
+                                  if ((r === from.r && c === from.c) || (r === to.r && c === to.c)) isLastMove = true;
+                              }
 
-                                  let bgClass = isDark ? currentTheme.dark : currentTheme.light;
-                                  if (isSelected) bgClass = currentTheme.selected;
-                                  else if (isLastMove) bgClass = isDark ? currentTheme.lastDark : currentTheme.lastLight;
+                              let bgClass = isDark ? currentTheme.dark : currentTheme.light;
+                              if (isSelected) bgClass = currentTheme.selected;
+                              else if (isLastMove) bgClass = isDark ? currentTheme.lastDark : currentTheme.lastLight;
 
-                                  return (
-                                      <div key={visualC} onPointerDown={(e) => handlePointerDown(e, r, c)} className={`flex-1 relative flex items-center justify-center ${bgClass} cursor-pointer`}>
-                                          {charPiece && (
-                                              <img
-                                                  src={getPieceUrl(pieceTheme, charPiece)}
-                                                  alt={charPiece}
-                                                  className={`w-full h-full p-[5%] drop-shadow-sm z-10 ${isDragged ? 'opacity-25' : ''}`}
-                                                  draggable="false"
-                                              />
-                                          )}
-                                          {isLegal && !isLegalCapture && (
-                                              <div className="w-[26%] h-[26%] rounded-full bg-slate-950/25 pointer-events-none z-20" />
-                                          )}
-                                          {isLegalCapture && (
-                                              <div className="absolute inset-[6%] rounded-full border-[3.5px] border-slate-950/30 pointer-events-none z-20" />
-                                          )}
-                                          {visualC === 0 && (
-                                              <span className={`absolute top-0.5 left-1 text-[9px] sm:text-[10px] font-mono font-semibold pointer-events-none ${isDark ? currentTheme.textD : currentTheme.textL}`}>
-                                                  {8 - r}
-                                              </span>
-                                          )}
-                                          {visualR === 7 && (
-                                              <span className={`absolute bottom-0.5 right-1 text-[9px] sm:text-[10px] font-mono font-semibold pointer-events-none ${isDark ? currentTheme.textD : currentTheme.textL}`}>
-                                                  {String.fromCharCode(97 + c)}
-                                              </span>
-                                          )}
-                                      </div>
-                                  );
-                              })}
-                          </div>
-                      ))}
+                              return (
+                                  <div
+                                      key={`${visualR}-${visualC}`}
+                                      onPointerDown={(e) => handlePointerDown(e, r, c)}
+                                      className={`min-w-0 min-h-0 relative flex items-center justify-center ${bgClass} cursor-pointer`}
+                                  >
+                                      {charPiece && (
+                                          <img
+                                              src={getPieceUrl(pieceTheme, charPiece)}
+                                              alt={charPiece}
+                                              className={`absolute inset-0 w-full h-full p-[4%] drop-shadow-sm z-10 ${isDragged ? 'opacity-25' : ''}`}
+                                              draggable="false"
+                                          />
+                                      )}
+                                      {isLegal && !isLegalCapture && (
+                                          <div className="w-[26%] h-[26%] rounded-full bg-slate-950/25 pointer-events-none z-20" />
+                                      )}
+                                      {isLegalCapture && (
+                                          <div className="absolute inset-[6%] rounded-full border-[3.5px] border-slate-950/30 pointer-events-none z-20" />
+                                      )}
+                                      {visualC === 0 && (
+                                          <span className={`absolute top-0.5 left-1 text-[9px] sm:text-[10px] font-mono font-semibold leading-none pointer-events-none ${isDark ? currentTheme.textD : currentTheme.textL}`}>
+                                              {8 - r}
+                                          </span>
+                                      )}
+                                      {visualR === 7 && (
+                                          <span className={`absolute bottom-0.5 right-1 text-[9px] sm:text-[10px] font-mono font-semibold leading-none pointer-events-none ${isDark ? currentTheme.textD : currentTheme.textL}`}>
+                                              {String.fromCharCode(97 + c)}
+                                          </span>
+                                      )}
+                                  </div>
+                              );
+                          })
+                      )}
                   </div>
               );
           };
@@ -4142,7 +4395,8 @@ const loadAllDatabases = async () => {
                               saveRoutineSession({ ...routineSession, currentIndex: nextIdx });
                           }
                       }
-                      setHomeTab('today');
+                      if (homeTab === 'modes') setActiveModeCard('routine');
+                      else setHomeTab('today');
                       setView('home');
                       return;
                   }
@@ -4161,7 +4415,7 @@ const loadAllDatabases = async () => {
                       const nextIdx = currentPuzzleIdx + (puzzleState !== 'playing' ? 1 : 0);
                       if (nextIdx >= (chessComSession.puzzles?.length || 1)) saveChessComSession(null);
                       else saveChessComSession({ ...chessComSession, currentIndex: nextIdx });
-                      setHomeTab('profile');
+                      if (homeTab !== 'today') setHomeTab('profile');
                       setView('home');
                       return;
                   }
@@ -4185,8 +4439,7 @@ const loadAllDatabases = async () => {
                   }
 
                   if (gameMode === 'daily') {
-                      setHomeTab('modes');
-                      setActiveModeCard('daily');
+                      if (homeTab === 'modes') setActiveModeCard('daily');
                       finishDaily(true);
                       return;
                   }
@@ -4221,7 +4474,7 @@ const loadAllDatabases = async () => {
 
               const renderDynamicSquares = (resultsArr) => {
                   const count = resultsArr.length;
-                  const sizeClass = count <= 5 ? 'w-9 h-9 text-xs' : (count <= 7 ? 'w-8 h-8 text-xs' : 'w-7 h-7 text-[11px]');
+                  const sizeClass = count <= 5 ? 'w-8 h-8 sm:w-9 sm:h-9 text-xs' : (count <= 7 ? 'w-7 h-7 sm:w-8 sm:h-8 text-xs' : 'w-6 h-6 sm:w-7 sm:h-7 text-[11px]');
                   return (
                       <div className="flex flex-wrap gap-1.5">
                           {resultsArr.map((res, i) => {
@@ -4244,6 +4497,178 @@ const loadAllDatabases = async () => {
                       </div>
                   );
               };
+
+              const progressWidget = (
+                  <>
+                      {gameMode === 'routine' && routineSession && (
+                          <div className="bg-slate-900/90 p-2.5 sm:p-3 rounded-xl border border-slate-800 space-y-2">
+                              <div className="grid grid-cols-3 gap-1 text-[11px] font-semibold text-center">
+                                  {[
+                                      { p: 1, label: '1. Échauff.' },
+                                      { p: 2, label: '2. Calcul' },
+                                      { p: 3, label: '3. Finales' }
+                                  ].map(({ p, label }) => (
+                                      <div key={p} className={`py-1 px-1 rounded-lg truncate border ${
+                                          routineSession.phase === p
+                                              ? 'bg-amber-500/15 border-amber-500/50 text-amber-300'
+                                              : (routineSession.phase > p ? 'bg-emerald-500/10 border-emerald-500/25 text-emerald-400' : 'bg-slate-950 border-slate-800 text-slate-500')
+                                      }`}>
+                                          {label}
+                                      </div>
+                                  ))}
+                              </div>
+
+                              {routineSession.phase === 1 && (() => {
+                                  const wHist = routineSession.warmupHistory || [];
+                                  const currentNum = wHist.length + (puzzleState === 'playing' ? 1 : 0);
+                                  return (
+                                      <div className="bg-slate-950/80 p-2.5 rounded-lg border border-slate-800 space-y-2">
+                                          <div className="flex justify-between items-center">
+                                              <div className="text-xs font-semibold text-slate-200">
+                                                  Échauffement · Problème n°{Math.max(1, currentNum)}
+                                              </div>
+                                              <button onClick={() => transitionRoutineToPhase(2)} className="text-[11px] bg-slate-900 hover:bg-slate-800 text-slate-300 px-2.5 py-1 rounded-md border border-slate-800 font-semibold transition">
+                                                  Étape 2 →
+                                              </button>
+                                          </div>
+
+                                          <div className="flex items-center gap-2">
+                                              <div className="flex-1 flex items-center justify-center gap-1.5 py-1 px-2 rounded-lg bg-emerald-500/10 border border-emerald-500/25 text-emerald-400 text-xs font-mono font-bold">
+                                                  <IconCheck size={13} />
+                                                  <span>{routineSession.warmupScore || 0} réussis</span>
+                                              </div>
+                                              <div className="flex-1 flex items-center justify-center gap-1.5 py-1 px-2 rounded-lg bg-rose-500/10 border border-rose-500/25 text-rose-400 text-xs font-mono font-bold">
+                                                  <IconX size={13} />
+                                                  <span>{routineSession.warmupFailed || 0} manqués</span>
+                                              </div>
+                                          </div>
+
+                                          <div className="flex flex-wrap gap-1">
+                                              {wHist.map((res, idx) => (
+                                                  <div
+                                                      key={idx}
+                                                      className={`w-5 h-5 sm:w-6 sm:h-6 rounded flex items-center justify-center text-[10px] font-mono font-semibold ${
+                                                          res === 'solved'
+                                                              ? 'bg-emerald-500/20 text-emerald-400 border border-emerald-500/40'
+                                                              : 'bg-rose-500/20 text-rose-400 border border-rose-500/40'
+                                                      }`}
+                                                  >
+                                                      {idx + 1}
+                                                  </div>
+                                              ))}
+                                              {puzzleState === 'playing' && (
+                                                  <div className="w-5 h-5 sm:w-6 sm:h-6 rounded flex items-center justify-center text-[10px] font-mono font-bold bg-amber-500 text-slate-950">
+                                                      {wHist.length + 1}
+                                                  </div>
+                                              )}
+                                          </div>
+                                      </div>
+                                  );
+                              })()}
+
+                              {routineSession.phase === 2 && (
+                                  <div className="space-y-1.5">
+                                      <div className="flex justify-between items-center text-xs">
+                                          <span className="font-semibold text-slate-200">Calcul profond ({currentPuzzleIdx + 1}/{routineSession.calcResults?.length})</span>
+                                          <span className="text-[11px] text-slate-400 font-mono">Classé</span>
+                                      </div>
+                                      {renderDynamicSquares(routineSession.calcResults || [])}
+                                  </div>
+                              )}
+
+                              {routineSession.phase === 3 && (
+                                  <div className="space-y-1.5">
+                                      <div className="flex justify-between items-center text-xs">
+                                          <span className="font-semibold text-slate-200">Ciblé & Finales ({currentPuzzleIdx + 1}/{routineSession.techResults?.length})</span>
+                                          <span className="text-[11px] text-amber-400 font-medium">
+                                              {currentPuzzle.id?.startsWith('cc_') ? 'Votre gaffe' : 'Finale / Thème'}
+                                          </span>
+                                      </div>
+                                      {renderDynamicSquares(routineSession.techResults || [])}
+                                  </div>
+                              )}
+                          </div>
+                      )}
+
+                      {gameMode === 'themes' && themesSession && (
+                          <div className="bg-slate-900/90 p-2.5 sm:p-3 rounded-xl border border-slate-800 space-y-2">
+                              <div className="flex justify-between items-center text-xs">
+                                  <span className="font-semibold text-slate-200">{themesSession.title}</span>
+                                  <span className="font-mono text-slate-400">{currentPuzzleIdx + 1}/{themesSession.results?.length}</span>
+                              </div>
+                              {renderDynamicSquares(themesSession.results || [])}
+                          </div>
+                      )}
+
+                      {gameMode === 'chesscom' && chessComSession && (
+                          <div className="bg-slate-900/90 p-2.5 sm:p-3 rounded-xl border border-slate-800 space-y-2">
+                              <div className="flex justify-between items-center text-xs">
+                                  <span className="font-semibold text-slate-200">Correction de vos gaffes</span>
+                                  <span className="font-mono text-slate-400">{currentPuzzleIdx + 1}/{chessComSession.results?.length}</span>
+                              </div>
+                              {renderDynamicSquares(chessComSession.results || [])}
+                          </div>
+                      )}
+
+                      {gameMode === 'rush' && (
+                          <div className="flex justify-between items-center bg-slate-900/90 p-2.5 sm:p-3 rounded-xl border border-slate-800">
+                              <div className="text-sm font-semibold text-slate-300">Score <span className="font-mono font-bold text-lg text-emerald-400 ml-1">{rushState.score}</span></div>
+                              <div className="flex gap-1.5">
+                                  {[...Array(3)].map((_, i) => (
+                                      <div key={i} className={`w-7 h-7 rounded-lg flex items-center justify-center border ${i < rushState.mistakes ? 'bg-rose-500/20 border-rose-500/50 text-rose-400' : 'bg-slate-950 border-slate-800 text-slate-700'}`}>
+                                          <IconX size={14} />
+                                      </div>
+                                  ))}
+                              </div>
+                          </div>
+                      )}
+
+                      {gameMode === 'woodpecker' && (
+                          <div className="flex justify-between items-center bg-slate-900/90 p-2.5 sm:p-3 rounded-xl border border-slate-800 text-xs">
+                              <span className="font-semibold text-slate-300">Cycle {woodpeckerState?.currentCycle} · <strong className="font-mono text-amber-400">{currentPuzzleIdx + 1}/{woodpeckerState?.totalPuzzles}</strong></span>
+                              <span className="font-mono text-rose-400">Erreurs : {woodpeckerState?.mistakes}</span>
+                          </div>
+                      )}
+
+                      {gameMode === 'survival' && (
+                          <div className="flex justify-between items-center bg-slate-900/90 p-2.5 sm:p-3 rounded-xl border border-slate-800 text-xs">
+                              <span className="font-semibold text-slate-300">Série Survie</span>
+                              <span className="font-mono font-bold text-sm text-amber-400">{currentPuzzleIdx} / {survivalPuzzles.length || 100}</span>
+                          </div>
+                      )}
+
+                      {gameMode === 'daily' && (
+                          <div className="flex justify-between items-center bg-slate-900/90 p-2.5 sm:p-3 rounded-xl border border-slate-800">
+                              <span className="text-xs font-semibold text-slate-400">Classique</span>
+                              <div className="flex gap-1.5">
+                                  {[0, 1, 2, 3, 4].map(i => {
+                                      const isPracticeSuccess = puzzleTimes[i] === 'NA_solved' || (typeof puzzleTimes[i] === 'string' && puzzleTimes[i].includes('_NA'));
+                                      let dotClass = 'bg-slate-950 text-slate-500 border border-slate-800';
+                                      if (i === currentPuzzleIdx) {
+                                          if (puzzleState === 'solved') dotClass = 'bg-emerald-500 text-slate-950 font-bold';
+                                          else if (puzzleState === 'failed') dotClass = 'bg-rose-500 text-white font-bold';
+                                          else dotClass = 'bg-amber-500 text-slate-950 font-bold';
+                                      } else if (isFailedScore(puzzleTimes[i])) {
+                                          dotClass = 'bg-rose-500/15 text-rose-400 border border-rose-500/35';
+                                      } else if (isPracticeSuccess || typeof puzzleTimes[i] === 'number') {
+                                          dotClass = 'bg-emerald-500/15 text-emerald-400 border border-emerald-500/35';
+                                      }
+                                      return (
+                                          <button
+                                              key={i}
+                                              type="button"
+                                              onClick={() => { if (isPracticeMode && !isAnimating) { initPuzzle(i); } }}
+                                              className={`w-8 h-8 rounded-lg flex items-center justify-center font-mono text-xs transition ${dotClass}`}
+                                          >
+                                              {i + 1}
+                                          </button>
+                                      );
+                                  })}
+                              </div>
+                          </div>
+                      )}
+                  </>
+              );
 
               let evalHeight = 50;
               if (analysis.eval) {
@@ -4269,27 +4694,30 @@ const loadAllDatabases = async () => {
 
               return (
                   <div
-                      className="w-full min-h-[100dvh] bg-slate-950 text-slate-100 flex flex-col lg:flex-row lg:items-center lg:justify-center lg:gap-8 p-3 sm:p-5 max-w-6xl mx-auto"
+                      className="w-full min-h-[100dvh] lg:h-[100dvh] bg-slate-950 text-slate-100 flex flex-col justify-between lg:flex-row lg:items-center lg:justify-center lg:gap-10 px-0 py-2 lg:p-6 overflow-x-hidden"
                       onPointerMove={handleGlobalPointerMove}
                       onPointerUp={handleGlobalPointerUp}
                       onPointerLeave={handleGlobalPointerUp}
                   >
-                      {/* BARRE HAUTE MOBILE */}
-                      <div className="w-full max-w-[440px] mx-auto flex lg:hidden justify-between items-center mb-2.5 shrink-0">
-                          <button onClick={saveAndExitToHome} className="flex items-center gap-1.5 text-slate-300 hover:text-white font-semibold text-xs bg-slate-900 py-1.5 px-3 rounded-lg border border-slate-800">
-                              <IconArrowLeft size={15} /> Accueil
-                          </button>
-                          <span className="text-xs font-mono font-semibold text-slate-400">
-                              Elo <strong className="text-amber-400">{ratedState.elo}</strong>
-                          </span>
-                          <div className={`text-sm font-mono font-bold px-2.5 py-1 bg-slate-900 rounded-lg border ${isCountdownUrgent ? 'text-rose-400 border-rose-500/40 animate-pulse' : 'text-slate-100 border-slate-800'}`}>
-                              {formatTime(globalTime)}
+                      {/* ZONE HAUTE MOBILE : EN-TÊTE + PROGRESSION */}
+                      <div className="w-[min(100vw,calc(100dvh-190px))] mx-auto px-3 flex lg:hidden flex-col gap-2 shrink-0">
+                          <div className="flex justify-between items-center">
+                              <button onClick={saveAndExitToHome} className="flex items-center gap-1.5 text-slate-300 hover:text-white font-semibold text-xs bg-slate-900 py-1.5 px-3 rounded-lg border border-slate-800">
+                                  <IconArrowLeft size={15} /> Accueil
+                              </button>
+                              <span className="text-xs font-mono font-semibold text-slate-400">
+                                  Elo <strong className="text-amber-400">{ratedState.elo}</strong>
+                              </span>
+                              <div className={`text-sm font-mono font-bold px-2.5 py-1 bg-slate-900 rounded-lg border ${isCountdownUrgent ? 'text-rose-400 border-rose-500/40 animate-pulse' : 'text-slate-100 border-slate-800'}`}>
+                                  {formatTime(globalTime)}
+                              </div>
                           </div>
+                          {progressWidget}
                       </div>
 
-                      {/* COLONNE GAUCHE : INDICATEUR DE TRAIT + ÉCHIQUIER TOUJOURS VISIBLE */}
-                      <div className="w-full max-w-[440px] lg:max-w-none lg:w-auto mx-auto lg:mx-0 flex flex-col items-center shrink-0">
-                          <div className="w-full lg:w-[min(74vh,560px)] flex items-center justify-between mb-2 px-0.5">
+                      {/* ZONE CENTRALE : ÉCHIQUIER CENTRÉ & BORD-À-BORD AU MILLIMÈTRE SUR MOBILE */}
+                      <div className="w-full lg:w-auto my-auto lg:my-0 flex flex-col items-center justify-center shrink-0">
+                          <div className="w-[min(100vw,calc(100dvh-190px))] lg:w-[min(84dvh,660px)] flex items-center justify-between mb-1.5 px-3 lg:px-0.5">
                               <div className="inline-flex items-center gap-2 px-2.5 py-1 rounded-lg bg-slate-900 border border-slate-800">
                                   <span className={`w-2.5 h-2.5 rounded-full ${activeTurnColor === 'w' ? 'bg-slate-100 ring-1 ring-slate-400' : 'bg-slate-950 ring-1 ring-slate-500'}`} />
                                   <span className="text-xs font-semibold text-slate-200">
@@ -4305,20 +4733,26 @@ const loadAllDatabases = async () => {
                               </span>
                           </div>
 
-                          <div className="w-full lg:w-[min(74vh,560px)] aspect-square relative flex items-center">
+                          {isAnalysisActive && (
+                              <div className={`lg:hidden w-[min(100vw,calc(100dvh-190px))] h-1.5 flex overflow-hidden ${evalBarBg}`}>
+                                  <div className={`h-full transition-all duration-300 ease-out ${evalBarFill}`} style={{ width: `${barHeight}%` }}></div>
+                              </div>
+                          )}
+
+                          <div className="w-[min(100vw,calc(100dvh-190px))] lg:w-[min(84dvh,660px)] aspect-square relative flex items-center justify-center">
                               {isAnalysisActive && (
-                                  <div className={`absolute -left-3 sm:-left-3.5 top-0 w-2 h-full rounded overflow-hidden flex flex-col justify-end border border-slate-800 ${evalBarBg}`}>
+                                  <div className={`hidden lg:flex absolute -left-4 top-0 w-2.5 h-full rounded overflow-hidden flex-col justify-end border border-slate-800 ${evalBarBg}`}>
                                       <div className={`w-full transition-all duration-300 ease-out ${evalBarFill}`} style={{ height: `${barHeight}%` }}></div>
                                   </div>
                               )}
-                              <div className={`w-full h-full rounded-lg transition-shadow duration-200 ${
-                                  gameMode === 'routine' && routineSession?.phase === 1 && puzzleState === 'solved'
-                                      ? 'ring-2 ring-emerald-500 shadow-[0_0_24px_rgba(16,185,129,0.25)]'
-                                      : (gameMode === 'routine' && routineSession?.phase === 1 && puzzleState === 'failed'
-                                          ? 'ring-2 ring-rose-500 shadow-[0_0_24px_rgba(244,63,94,0.25)]'
-                                          : '')
-                              }`}>
+
+                              <div className="w-full h-full relative">
                                   {renderBoard()}
+                                  {gameMode === 'routine' && routineSession?.phase === 1 && puzzleState !== 'playing' && (
+                                      <div className={`absolute inset-0 pointer-events-none z-20 ring-4 ring-inset ${
+                                          puzzleState === 'solved' ? 'ring-emerald-500' : 'ring-rose-500'
+                                      }`} />
+                                  )}
                               </div>
 
                               {gameMode === 'routine' && routineSession?.phase === 1 && puzzleState !== 'playing' && (
@@ -4336,9 +4770,8 @@ const loadAllDatabases = async () => {
                           </div>
                       </div>
 
-                      {/* COLONNE DROITE : TABLEAU DE BORD & CONTRÔLES */}
-                      <div className="w-full max-w-[440px] lg:w-[390px] xl:w-[410px] mx-auto lg:mx-0 mt-3 lg:mt-0 flex flex-col gap-2.5 shrink-0">
-                          {/* En-tête Desktop */}
+                      {/* ZONE BASSE MOBILE / COLONNE DROITE DESKTOP */}
+                      <div className="w-[min(100vw,calc(100dvh-190px))] lg:w-[390px] xl:w-[410px] mx-auto lg:mx-0 px-3 lg:px-0 pt-2 lg:pt-0 flex flex-col gap-2.5 shrink-0">
                           <div className="hidden lg:flex items-center justify-between bg-slate-900/90 p-3 rounded-xl border border-slate-800">
                               <button onClick={saveAndExitToHome} className="flex items-center gap-1.5 text-slate-300 hover:text-white font-semibold text-xs bg-slate-950 py-2 px-3 rounded-lg border border-slate-800 hover:border-slate-700 transition">
                                   <IconArrowLeft size={15} /> Pause / Accueil
@@ -4351,181 +4784,12 @@ const loadAllDatabases = async () => {
                               </div>
                           </div>
 
-                          {/* Progression du mode actif */}
-                          {gameMode === 'routine' && routineSession && (
-                              <div className="bg-slate-900/90 p-3 rounded-xl border border-slate-800 space-y-2.5">
-                                  <div className="grid grid-cols-3 gap-1 text-[11px] font-semibold text-center">
-                                      {[
-                                          { p: 1, label: '1. Échauff.' },
-                                          { p: 2, label: '2. Calcul' },
-                                          { p: 3, label: '3. Finales' }
-                                      ].map(({ p, label }) => (
-                                          <div key={p} className={`py-1.5 px-1 rounded-lg truncate border ${
-                                              routineSession.phase === p
-                                                  ? 'bg-amber-500/15 border-amber-500/50 text-amber-300'
-                                                  : (routineSession.phase > p ? 'bg-emerald-500/10 border-emerald-500/25 text-emerald-400' : 'bg-slate-950 border-slate-800 text-slate-500')
-                                          }`}>
-                                              {label}
-                                          </div>
-                                      ))}
-                                  </div>
+                          <div className="hidden lg:block">
+                              {progressWidget}
+                          </div>
 
-                                  {routineSession.phase === 1 && (() => {
-                                      const wHist = routineSession.warmupHistory || [];
-                                      const currentNum = wHist.length + (puzzleState === 'playing' ? 1 : 0);
-                                      return (
-                                          <div className="bg-slate-950/80 p-3 rounded-lg border border-slate-800 space-y-2.5">
-                                              <div className="flex justify-between items-center">
-                                                  <div>
-                                                      <div className="text-xs font-semibold text-slate-200">
-                                                          Échauffement · Problème n°{Math.max(1, currentNum)}
-                                                      </div>
-                                                      <div className="text-[11px] text-slate-500">3 minutes · Hors classement Elo</div>
-                                                  </div>
-                                                  <button onClick={() => transitionRoutineToPhase(2)} className="text-[11px] bg-slate-900 hover:bg-slate-800 text-slate-300 px-2.5 py-1 rounded-md border border-slate-800 font-semibold transition">
-                                                      Étape 2 →
-                                                  </button>
-                                              </div>
-
-                                              <div className="flex items-center gap-2">
-                                                  <div className="flex-1 flex items-center justify-center gap-1.5 py-1.5 px-2.5 rounded-lg bg-emerald-500/10 border border-emerald-500/25 text-emerald-400 text-xs font-mono font-bold">
-                                                      <IconCheck size={14} />
-                                                      <span>{routineSession.warmupScore || 0} réussis</span>
-                                                  </div>
-                                                  <div className="flex-1 flex items-center justify-center gap-1.5 py-1.5 px-2.5 rounded-lg bg-rose-500/10 border border-rose-500/25 text-rose-400 text-xs font-mono font-bold">
-                                                      <IconX size={14} />
-                                                      <span>{routineSession.warmupFailed || 0} manqués</span>
-                                                  </div>
-                                              </div>
-
-                                              <div className="flex flex-wrap gap-1.5 pt-0.5">
-                                                  {wHist.map((res, idx) => (
-                                                      <div
-                                                          key={idx}
-                                                          className={`w-6 h-6 rounded-md flex items-center justify-center text-[10px] font-mono font-semibold ${
-                                                              res === 'solved'
-                                                                  ? 'bg-emerald-500/20 text-emerald-400 border border-emerald-500/40'
-                                                                  : 'bg-rose-500/20 text-rose-400 border border-rose-500/40'
-                                                          }`}
-                                                      >
-                                                          {idx + 1}
-                                                      </div>
-                                                  ))}
-                                                  {puzzleState === 'playing' && (
-                                                      <div className="w-6 h-6 rounded-md flex items-center justify-center text-[10px] font-mono font-bold bg-amber-500 text-slate-950">
-                                                          {wHist.length + 1}
-                                                      </div>
-                                                  )}
-                                              </div>
-                                          </div>
-                                      );
-                                  })()}
-
-                                  {routineSession.phase === 2 && (
-                                      <div className="space-y-2">
-                                          <div className="flex justify-between items-center text-xs">
-                                              <span className="font-semibold text-slate-200">Calcul profond ({currentPuzzleIdx + 1}/{routineSession.calcResults?.length})</span>
-                                              <span className="text-[11px] text-slate-400 font-mono">Classé</span>
-                                          </div>
-                                          {renderDynamicSquares(routineSession.calcResults || [])}
-                                      </div>
-                                  )}
-
-                                  {routineSession.phase === 3 && (
-                                      <div className="space-y-2">
-                                          <div className="flex justify-between items-center text-xs">
-                                              <span className="font-semibold text-slate-200">Ciblé & Finales ({currentPuzzleIdx + 1}/{routineSession.techResults?.length})</span>
-                                              <span className="text-[11px] text-amber-400 font-medium">
-                                                  {currentPuzzle.id?.startsWith('cc_') ? 'Votre gaffe' : 'Finale / Thème'}
-                                              </span>
-                                          </div>
-                                          {renderDynamicSquares(routineSession.techResults || [])}
-                                      </div>
-                                  )}
-                              </div>
-                          )}
-
-                          {gameMode === 'themes' && themesSession && (
-                              <div className="bg-slate-900/90 p-3 rounded-xl border border-slate-800 space-y-2">
-                                  <div className="flex justify-between items-center text-xs">
-                                      <span className="font-semibold text-slate-200">{themesSession.title}</span>
-                                      <span className="font-mono text-slate-400">{currentPuzzleIdx + 1}/{themesSession.results?.length}</span>
-                                  </div>
-                                  {renderDynamicSquares(themesSession.results || [])}
-                              </div>
-                          )}
-
-                          {gameMode === 'chesscom' && chessComSession && (
-                              <div className="bg-slate-900/90 p-3 rounded-xl border border-slate-800 space-y-2">
-                                  <div className="flex justify-between items-center text-xs">
-                                      <span className="font-semibold text-slate-200">Correction de vos gaffes</span>
-                                      <span className="font-mono text-slate-400">{currentPuzzleIdx + 1}/{chessComSession.results?.length}</span>
-                                  </div>
-                                  {renderDynamicSquares(chessComSession.results || [])}
-                              </div>
-                          )}
-
-                          {gameMode === 'rush' && (
-                              <div className="flex justify-between items-center bg-slate-900/90 p-3 rounded-xl border border-slate-800">
-                                  <div className="text-sm font-semibold text-slate-300">Score <span className="font-mono font-bold text-lg text-emerald-400 ml-1">{rushState.score}</span></div>
-                                  <div className="flex gap-1.5">
-                                      {[...Array(3)].map((_, i) => (
-                                          <div key={i} className={`w-7 h-7 rounded-lg flex items-center justify-center border ${i < rushState.mistakes ? 'bg-rose-500/20 border-rose-500/50 text-rose-400' : 'bg-slate-950 border-slate-800 text-slate-700'}`}>
-                                              <IconX size={14} />
-                                          </div>
-                                      ))}
-                                  </div>
-                              </div>
-                          )}
-
-                          {gameMode === 'woodpecker' && (
-                              <div className="flex justify-between items-center bg-slate-900/90 p-3 rounded-xl border border-slate-800 text-xs">
-                                  <span className="font-semibold text-slate-300">Cycle {woodpeckerState?.currentCycle} · <strong className="font-mono text-amber-400">{currentPuzzleIdx + 1}/{woodpeckerState?.totalPuzzles}</strong></span>
-                                  <span className="font-mono text-rose-400">Erreurs : {woodpeckerState?.mistakes}</span>
-                              </div>
-                          )}
-
-                          {gameMode === 'survival' && (
-                              <div className="flex justify-between items-center bg-slate-900/90 p-3 rounded-xl border border-slate-800 text-xs">
-                                  <span className="font-semibold text-slate-300">Série Survie</span>
-                                  <span className="font-mono font-bold text-sm text-amber-400">{currentPuzzleIdx} / {survivalPuzzles.length || 100}</span>
-                              </div>
-                          )}
-
-                          {gameMode === 'daily' && (
-                              <div className="flex justify-between items-center bg-slate-900/90 p-3 rounded-xl border border-slate-800">
-                                  <span className="text-xs font-semibold text-slate-400">Classique</span>
-                                  <div className="flex gap-1.5">
-                                      {[0, 1, 2, 3, 4].map(i => {
-                                          const isPracticeSuccess = puzzleTimes[i] === 'NA_solved' || (typeof puzzleTimes[i] === 'string' && puzzleTimes[i].includes('_NA'));
-                                          let dotClass = 'bg-slate-950 text-slate-500 border border-slate-800';
-                                          if (i === currentPuzzleIdx) {
-                                              if (puzzleState === 'solved') dotClass = 'bg-emerald-500 text-slate-950 font-bold';
-                                              else if (puzzleState === 'failed') dotClass = 'bg-rose-500 text-white font-bold';
-                                              else dotClass = 'bg-amber-500 text-slate-950 font-bold';
-                                          } else if (isFailedScore(puzzleTimes[i])) {
-                                              dotClass = 'bg-rose-500/15 text-rose-400 border border-rose-500/35';
-                                          } else if (isPracticeSuccess || typeof puzzleTimes[i] === 'number') {
-                                              dotClass = 'bg-emerald-500/15 text-emerald-400 border border-emerald-500/35';
-                                          }
-                                          return (
-                                              <button
-                                                  key={i}
-                                                  type="button"
-                                                  onClick={() => { if (isPracticeMode && !isAnimating) { initPuzzle(i); } }}
-                                                  className={`w-8 h-8 rounded-lg flex items-center justify-center font-mono text-xs transition ${dotClass}`}
-                                              >
-                                                  {i + 1}
-                                              </button>
-                                          );
-                                      })}
-                                  </div>
-                              </div>
-                          )}
-
-                          {/* BANDEAU DE BILAN COMPACT (SANS MASQUER L'ÉCHIQUIER) */}
                           {puzzleState !== 'playing' && !(gameMode === 'routine' && routineSession?.phase === 1) && !(gameMode === 'rush' && rushState.mistakes < 3) && (
-                              <div className={`p-3.5 rounded-xl border space-y-2 ${puzzleState === 'solved' ? 'bg-emerald-950/25 border-emerald-500/30' : 'bg-rose-950/25 border-rose-500/30'}`}>
+                              <div className={`p-3 rounded-xl border space-y-1.5 ${puzzleState === 'solved' ? 'bg-emerald-950/25 border-emerald-500/30' : 'bg-rose-950/25 border-rose-500/30'}`}>
                                   <div className="flex items-center justify-between gap-2">
                                       <div className={`flex items-center gap-1.5 text-sm font-bold ${puzzleState === 'solved' ? 'text-emerald-400' : 'text-rose-400'}`}>
                                           {puzzleState === 'solved' ? <IconCheck size={16} /> : <IconX size={16} />}
@@ -4544,7 +4808,7 @@ const loadAllDatabases = async () => {
                                   </div>
 
                                   {puzzleThemes.length > 0 && (
-                                      <div className="flex flex-wrap gap-1.5 pt-1">
+                                      <div className="flex flex-wrap gap-1.5 pt-0.5">
                                           {puzzleThemes.map(t => (
                                               <span key={t} className="px-2 py-0.5 bg-slate-950/80 border border-slate-800 rounded-md text-[11px] font-medium text-slate-300">
                                                   {THEME_LABELS[t].label}
@@ -4555,7 +4819,6 @@ const loadAllDatabases = async () => {
                               </div>
                           )}
 
-                          {/* MODULE STOCKFISH */}
                           {((puzzleState !== 'playing' && !(gameMode === 'routine' && routineSession?.phase === 1) && !(gameMode === 'rush' && rushState.mistakes < 3)) || isPracticeMode) && (
                               <div className="bg-slate-900/90 rounded-xl border border-slate-800 p-2.5">
                                   {!isAnalysisActive ? (
@@ -4585,7 +4848,6 @@ const loadAllDatabases = async () => {
                               </div>
                           )}
 
-                          {/* NAVIGATION DES COUPS & BOUTON PRINCIPAL */}
                           <div className="flex flex-col gap-2">
                               <div className="flex items-center gap-2 bg-slate-900/90 p-1.5 rounded-xl border border-slate-800 h-11">
                                   <button onClick={() => navigateHistory(-1)} disabled={historyIndex === 0 || isAnimating} className="flex-1 h-full bg-slate-950 hover:bg-slate-800 disabled:opacity-30 rounded-lg transition flex items-center justify-center text-slate-200 border border-slate-800/80">
@@ -4637,7 +4899,7 @@ const loadAllDatabases = async () => {
             <div className="flex min-h-screen bg-slate-950 w-full overflow-x-hidden">
                 <SettingsModal />
                 {renderOnboardingModal()}
-                <div className="flex-1 relative w-full">
+                <div className="flex-1 min-w-0 relative w-full">
                     {ghostPiece && <img src={getPieceUrl(pieceTheme, ghostPiece.piece)} alt="dragged" className="fixed pointer-events-none z-[100] w-16 h-16 drop-shadow-2xl" style={{left: ghostPiece.x, top: ghostPiece.y, transform: 'translate(-50%, -50%)'}} />}
                     {view === 'home' && renderHome()}
                     {view === 'playing' && renderPlaying()}
