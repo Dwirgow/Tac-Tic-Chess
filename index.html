@@ -39,17 +39,22 @@
     <link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@500;600;700&family=Plus+Jakarta+Sans:wght@400;500;600;700;800&display=swap" rel="stylesheet">
 
     <style>
-        body, html {
+        html {
+            background-color: #020617;
+            overflow-x: clip;
+            overflow-y: auto;
+            overscroll-behavior-y: contain;
+        }
+        body {
             background-color: #020617;
             color: #f8fafc;
             font-family: 'Plus Jakarta Sans', -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif;
             margin: 0;
             padding: 0;
             width: 100%;
-            max-width: 100vw;
             min-height: 100vh;
-            overflow-x: hidden;
-            overscroll-behavior: none;
+            overflow-x: clip;
+            overflow-y: visible;
             -webkit-user-select: none;
             user-select: none;
             -webkit-font-smoothing: antialiased;
@@ -4296,7 +4301,7 @@ const loadAllDatabases = async () => {
               return (
                   <div
                       ref={boardRef}
-                      className="w-full h-full grid grid-cols-8 grid-rows-8 border-0 lg:border lg:border-slate-800 rounded-none lg:rounded-xl overflow-hidden shadow-2xl relative touch-none select-none"
+                      className={`w-full h-full grid grid-cols-8 grid-rows-8 border-0 lg:border lg:border-slate-800 rounded-none lg:rounded-xl overflow-hidden shadow-2xl relative select-none ${(puzzleState === 'playing' || isAnalysisActive) ? 'touch-none' : 'touch-pan-y'}`}
                   >
                       {visualBoard.map((row, visualR) =>
                           row.map((charPiece, visualC) => {
@@ -4694,7 +4699,7 @@ const loadAllDatabases = async () => {
 
               return (
                   <div
-                      className="w-full min-h-[100dvh] lg:h-[100dvh] bg-slate-950 text-slate-100 flex flex-col justify-between lg:flex-row lg:items-center lg:justify-center lg:gap-10 px-0 py-2 lg:p-6 overflow-x-hidden"
+                      className="w-full min-h-[100dvh] bg-slate-950 text-slate-100 flex flex-col justify-between lg:flex-row lg:items-center lg:justify-center lg:gap-10 px-0 py-2 pb-8 lg:p-6 [overflow-x:clip]"
                       onPointerMove={handleGlobalPointerMove}
                       onPointerUp={handleGlobalPointerUp}
                       onPointerLeave={handleGlobalPointerUp}
@@ -4896,7 +4901,7 @@ const loadAllDatabases = async () => {
           };
 
           return (
-            <div className="flex min-h-screen bg-slate-950 w-full overflow-x-hidden">
+           <div className="min-h-screen bg-slate-950 w-full [overflow-x:clip]">
                 <SettingsModal />
                 {renderOnboardingModal()}
                 <div className="flex-1 min-w-0 relative w-full">
