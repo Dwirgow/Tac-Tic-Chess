@@ -2131,7 +2131,8 @@
           const effectiveDisplayName = linkedChessComUser || (username || '').trim() || 'Joueur Anonyme';
 
           const saveScoreToFirebase = async (mergedTimes, customUsername = null) => {
-              if (!fbUser || !fbDb || !window.FirebaseLib) return;
+              const isCompleted = Array.isArray(mergedTimes) && mergedTimes.length === 5 && mergedTimes.every(t => t !== null && t !== undefined && t !== '');
+              if (!fbUser || !fbDb || !window.FirebaseLib || !isCompleted) return;
               const isPerfect = mergedTimes.every(t => typeof t === 'number');
               const displayName = (customUsername ?? effectiveDisplayName ?? '').trim() || "Joueur Anonyme";
               try {
@@ -2160,7 +2161,7 @@
               setIsEditingUsername(false);
               const hDay = history[getHistoryKey(selectedDate)];
               const offTimes = hDay ? (hDay.officialTimes || hDay.times) : null;
-              if (Array.isArray(offTimes) && offTimes.some(t => t !== null)) {
+              if (Array.isArray(offTimes) && offTimes.length === 5 && offTimes.every(t => t !== null && t !== undefined)) {
                   await saveScoreToFirebase(offTimes, clean);
               }
           };
@@ -2275,7 +2276,12 @@
                   const allDocs = snapshot.docs.map(d => d.data());
                   const byUser = new Map();
                   allDocs
-                      .filter(s => s.date === selectedDate && Array.isArray(s.times))
+                      .filter(s =>
+                          s.date === selectedDate &&
+                          Array.isArray(s.times) &&
+                          s.times.length === 5 &&
+                          s.times.every(t => t !== null && t !== undefined && t !== '')
+                      )
                       .forEach(s => {
                           const prev = byUser.get(s.userId);
                           if (!prev || (s.timestamp || 0) >= (prev.timestamp || 0)) {
@@ -3277,6 +3283,14 @@
 
           const [homeTab, setHomeTab] = useState('today');
           const [activeModeCard, setActiveModeCard] = useState('routine');
+          const [showOtherModes, setShowOtherModes] = useState(false);
+
+          // Ouvre automatiquement le volet si on revient d'un mode non classé
+          useEffect(() => {
+              if (['chesscom', 'woodpecker', 'rush', 'survival'].includes(activeModeCard)) {
+                  setShowOtherModes(true);
+              }
+          }, [activeModeCard]);
 
           // Synchronise automatiquement le mode sélectionné uniquement dans l'onglet Modes
           useEffect(() => {
@@ -3849,7 +3863,7 @@
               const MODES_CATALOG = [
                   {
                       key: 'routine',
-                      title: `Objectif ${targetElo} elo - Classé`,
+                      title: `Objectif ${targetElo} elo`,
 					  ranked: true,
                       desc: 'Parcours guidé en 3 étapes : échauffement, calcul pur et finales',
                       Icon: IconTarget,
@@ -3857,7 +3871,7 @@
                   },
 				  {
                       key: 'daily',
-                      title: 'Classique 5 minutes - Classé',
+                      title: 'Classique 5 minutes',
                       ranked: true,
                       desc: '5 problèmes quotidiens calibrés autour de votre Elo',
                       Icon: IconCalendar,
@@ -3865,7 +3879,7 @@
                   },
                   {
                       key: 'themes',
-                      title: 'Faiblesses - Classé',
+                      title: 'Faiblesses',
 					  ranked: true,
                       desc: 'Travail ciblé sur vos motifs faibles',
                       Icon: IconLayers,
@@ -3924,17 +3938,18 @@
                                   </div>
                               </div>
 
-                              {/* Navigation 3 onglets sur Desktop */}
+                              {/* Navigation 4 onglets sur Desktop */}
                               <nav className="hidden md:flex items-center bg-slate-950/70 p-1 rounded-xl border border-slate-800">
                                   {[
                                       { id: 'today', label: "Aujourd'hui", Icon: IconTarget },
                                       { id: 'modes', label: 'Modes', Icon: IconGrid },
+                                      { id: 'stats', label: 'Statistiques', Icon: IconTrendingUp },
                                       { id: 'profile', label: 'Profil', Icon: IconUser }
                                   ].map(({ id, label, Icon }) => (
                                       <button
                                           key={id}
                                           onClick={() => setHomeTab(id)}
-                                          className={`px-4 py-1.5 rounded-lg text-xs font-semibold transition flex items-center gap-2 ${
+                                          className={`px-3.5 py-1.5 rounded-lg text-xs font-semibold transition flex items-center gap-1.5 ${
                                               homeTab === id ? 'bg-amber-500 text-slate-950 shadow-sm' : 'text-slate-400 hover:text-slate-200'
                                           }`}
                                       >
@@ -3945,7 +3960,7 @@
 
                               <div className="flex items-center gap-2">
                                   <button
-                                      onClick={() => setHomeTab('profile')}
+                                      onClick={() => setHomeTab('stats')}
                                       className="px-3 py-1.5 rounded-lg bg-slate-950/70 border border-slate-800 hover:border-slate-700 transition flex items-center gap-2"
                                   >
                                       <span className="text-[11px] font-medium text-slate-400">Elo</span>
@@ -3967,22 +3982,23 @@
                               </div>
                           </div>
 
-                          {/* Navigation 3 onglets sur Mobile */}
+                          {/* Navigation 4 onglets sur Mobile */}
                           <div className="md:hidden px-4 pb-3">
                               <nav className="flex items-center bg-slate-950/70 p-1 rounded-xl border border-slate-800">
                                   {[
                                       { id: 'today', label: "Aujourd'hui", Icon: IconTarget },
                                       { id: 'modes', label: 'Modes', Icon: IconGrid },
+                                      { id: 'stats', label: 'Stats', Icon: IconTrendingUp },
                                       { id: 'profile', label: 'Profil', Icon: IconUser }
                                   ].map(({ id, label, Icon }) => (
                                       <button
                                           key={id}
                                           onClick={() => setHomeTab(id)}
-                                          className={`flex-1 py-2 rounded-lg text-xs font-semibold transition flex items-center justify-center gap-1.5 ${
+                                          className={`flex-1 py-2 px-1 rounded-lg text-[11px] sm:text-xs font-semibold transition flex items-center justify-center gap-1 ${
                                               homeTab === id ? 'bg-amber-500 text-slate-950 shadow-sm' : 'text-slate-400'
                                           }`}
                                       >
-                                          <Icon size={14} /> {label}
+                                          <Icon size={13} /> <span className="truncate">{label}</span>
                                       </button>
                                   ))}
                               </nav>
@@ -4159,7 +4175,7 @@
                                                   <button onClick={() => setWeekOffset(w => w + 1)} className="p-1 hover:bg-slate-800 rounded-lg text-slate-400 transition"><IconArrowRight size={17} /></button>
                                               </div>
 
-                                              <div className="flex justify-between">
+                                              <div className="flex justify-between gap-1">
                                                   {weekDays.map((day) => {
                                                       const loopHistDay = history[getHistoryKey(day.dateStr)];
                                                       const loopDayIsStarted = loopHistDay !== undefined;
@@ -4169,16 +4185,42 @@
                                                       const loopDayIsPerfect = loopDayIsCompleted && loopCurrentTimes.every(t => typeof t === 'number' || t === 'NA_solved' || (typeof t === 'string' && t.includes('_NA')));
                                                       const isSelected = selectedDate === day.dateStr;
 
-                                                      let cls = "w-8 h-8 sm:w-9 sm:h-9 rounded-lg flex items-center justify-center font-semibold text-xs transition ";
-                                                      if (day.isFuture) cls += "bg-slate-900/50 text-slate-600 cursor-not-allowed border border-slate-800/60";
-                                                      else if (loopDayIsCompleted) cls += loopDayIsPerfect ? "bg-emerald-500/20 text-emerald-300 border border-emerald-500/40" : "bg-rose-500/20 text-rose-300 border border-rose-500/40";
-                                                      else if (loopDayIsStarted) cls += "bg-amber-500/20 text-amber-300 border border-amber-500/40";
-                                                      else cls += "bg-slate-900 text-slate-300 border border-slate-800 hover:border-slate-700";
-                                                      if (isSelected) cls += " ring-2 ring-amber-500";
+                                                      let boxCls = "w-8 h-8 sm:w-9 sm:h-9 rounded-lg flex items-center justify-center text-xs border transition-all ";
+                                                      let barCls = "bg-transparent";
+
+                                                      if (day.isFuture) {
+                                                          boxCls += "bg-slate-900/50 text-slate-600 opacity-50 cursor-not-allowed border-slate-800/60 font-medium";
+                                                      } else if (isSelected) {
+                                                          if (loopDayIsCompleted && loopDayIsPerfect) {
+                                                              boxCls += "bg-emerald-500 text-slate-950 border-emerald-500 font-extrabold shadow-md scale-105";
+                                                              barCls = "bg-emerald-500";
+                                                          } else if (loopDayIsCompleted) {
+                                                              boxCls += "bg-rose-500 text-white border-rose-500 font-extrabold shadow-md scale-105";
+                                                              barCls = "bg-rose-500";
+                                                          } else {
+                                                              boxCls += "bg-amber-500 text-slate-950 border-amber-500 font-extrabold shadow-md scale-105";
+                                                              barCls = "bg-amber-500";
+                                                          }
+                                                      } else if (loopDayIsCompleted) {
+                                                          boxCls += loopDayIsPerfect
+                                                              ? "bg-emerald-500/15 text-emerald-400 border-emerald-500/35 hover:border-emerald-500 font-semibold"
+                                                              : "bg-rose-500/15 text-rose-400 border-rose-500/35 hover:border-rose-500 font-semibold";
+                                                      } else if (loopDayIsStarted) {
+                                                          boxCls += "bg-amber-500/15 text-amber-400 border-amber-500/35 hover:border-amber-500 font-semibold";
+                                                      } else {
+                                                          boxCls += "bg-slate-900 text-slate-300 border-slate-800 hover:border-slate-700 font-semibold";
+                                                      }
 
                                                       return (
-                                                          <button key={day.dateStr} disabled={day.isFuture} onClick={() => setSelectedDate(day.dateStr)} className={cls}>
-                                                              {day.initial}
+                                                          <button
+                                                              key={day.dateStr}
+                                                              type="button"
+                                                              disabled={day.isFuture}
+                                                              onClick={() => setSelectedDate(day.dateStr)}
+                                                              className="flex flex-col items-center gap-1 focus:outline-none"
+                                                          >
+                                                              <span className={boxCls}>{day.initial}</span>
+                                                              <span className={`w-4 h-1 rounded-full transition-all ${barCls}`} />
                                                           </button>
                                                       );
                                                   })}
@@ -4295,36 +4337,111 @@
                           {homeTab === 'modes' && (
                               <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start animate-view-fade">
                                   {/* Grille de sélection des 5 modes */}
-                                  <div className="lg:col-span-5 grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-1 gap-2.5">
-                                      {MODES_CATALOG.map(({ key, title, ranked, desc, Icon, badge }) => {
-                                          const active = activeModeCard === key;
-                                          return (
-                                              <button
-                                                  key={key}
-                                                  onClick={() => { setActiveModeCard(key); setGameMode(key); }}
-                                                  className={`p-4 rounded-xl border text-left transition flex items-start gap-3.5 ${
-                                                      active
-                                                          ? 'bg-slate-900 border-amber-500/70 shadow-sm'
-                                                          : 'bg-slate-900/50 border-slate-800/90 hover:border-slate-700 hover:bg-slate-900/80'
-                                                  }`}
-                                              >
-                                                  <div className={`p-2 rounded-lg border shrink-0 mt-0.5 ${active ? 'bg-amber-500/10 border-amber-500/30 text-amber-400' : 'bg-slate-950 border-slate-800 text-slate-400'}`}>
-                                                      <Icon size={17} />
-                                                  </div>
-                                                  <div className="flex-1 min-w-0">
-                                                      <div className="flex items-center justify-between gap-2">
-                                                          <span className={`font-semibold text-sm truncate ${active ? 'text-slate-100' : 'text-slate-300'}`}>{title}</span>
-                                                          {ranked && (
-                                                              <span className="px-2 py-0.5 rounded-full text-[10px] font-mono font-semibold bg-slate-950 border border-slate-800 text-amber-400 shrink-0">
-                                                                  {badge}
+                                  {/* Colonne de sélection : Modes classés + volet déroulant Autres Modes */}
+                                  <div className="lg:col-span-5 space-y-2.5">
+                                      {(() => {
+                                          const rankedModes = MODES_CATALOG.filter(m => m.ranked);
+                                          const otherModes = MODES_CATALOG.filter(m => !m.ranked);
+                                          const isOtherActive = otherModes.some(m => m.key === activeModeCard);
+
+                                          const renderModeCard = ({ key, title, ranked, desc, Icon, badge }) => {
+                                              const active = activeModeCard === key;
+                                              return (
+                                                  <button
+                                                      key={key}
+                                                      type="button"
+                                                      onClick={() => { setActiveModeCard(key); setGameMode(key); }}
+                                                      className={`w-full p-4 rounded-xl border text-left transition flex items-start gap-3.5 ${
+                                                          active
+                                                              ? 'bg-slate-900 border-amber-500/70 shadow-sm'
+                                                              : 'bg-slate-900/50 border-slate-800/90 hover:border-slate-700 hover:bg-slate-900/80'
+                                                      }`}
+                                                  >
+                                                      <div className={`p-2 rounded-lg border shrink-0 mt-0.5 ${active ? 'bg-amber-500/10 border-amber-500/30 text-amber-400' : 'bg-slate-950 border-slate-800 text-slate-400'}`}>
+                                                          <Icon size={17} />
+                                                      </div>
+                                                      <div className="flex-1 min-w-0">
+                                                          <div className="flex items-center justify-between gap-2">
+                                                              <span className={`font-semibold text-sm truncate ${active ? 'text-slate-100' : 'text-slate-300'}`}>
+                                                                  {title}
+                                                                  {ranked && (
+                                                                      <span className="font-semibold text-amber-400">
+                                                                          <span className="text-slate-500 mx-1.5 font-normal">|</span>Classé
+                                                                      </span>
+                                                                  )}
                                                               </span>
+                                                              {badge && (
+                                                                  <span className="px-2 py-0.5 rounded-full text-[10px] font-mono font-semibold bg-slate-950 border border-slate-800 text-amber-400 shrink-0">
+                                                                      {badge}
+                                                                  </span>
+                                                              )}
+                                                          </div>
+                                                          <p className="text-xs text-slate-400 mt-1 leading-snug">{desc}</p>
+                                                      </div>
+                                                  </button>
+                                              );
+                                          };
+
+                                          return (
+                                              <>
+                                                  {/* Modes classés toujours visibles */}
+                                                  <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-1 gap-2.5">
+                                                      {rankedModes.map(renderModeCard)}
+                                                  </div>
+
+                                                  {/* Volet déroulant Autres Modes (hors classement) */}
+                                                  {otherModes.length > 0 && (
+                                                      <div className="pt-1 space-y-2.5">
+                                                          <button
+                                                              type="button"
+                                                              onClick={() => setShowOtherModes(prev => !prev)}
+                                                              className={`w-full p-4 rounded-xl border text-left transition flex items-center gap-3.5 ${
+                                                                  isOtherActive
+                                                                      ? 'bg-slate-900 border-amber-500/70 shadow-sm'
+                                                                      : 'bg-slate-900/50 border-slate-800/90 hover:border-slate-700 hover:bg-slate-900/80'
+                                                              }`}
+                                                          >
+                                                              <div className={`p-2 rounded-lg border shrink-0 ${isOtherActive || showOtherModes ? 'bg-amber-500/10 border-amber-500/30 text-amber-400' : 'bg-slate-950 border-slate-800 text-slate-400'}`}>
+                                                                  <IconGrid size={17} />
+                                                              </div>
+                                                              <div className="flex-1 min-w-0">
+                                                                  <div className="flex items-center gap-2">
+                                                                      <span className={`font-semibold text-sm ${isOtherActive || showOtherModes ? 'text-slate-100' : 'text-slate-300'}`}>
+                                                                          Autres modes
+                                                                      </span>
+                                                                      <span className="px-2 py-0.5 rounded-full text-[10px] font-mono font-semibold bg-slate-950 border border-slate-800 text-slate-400">
+                                                                          {otherModes.length}
+                                                                      </span>
+                                                                  </div>
+                                                                  <p className="text-xs text-slate-400 mt-0.5 truncate">
+                                                                      Hors classement · Gaffes, Pic Vert, Rush, Survie
+                                                                  </p>
+                                                              </div>
+                                                              <svg
+                                                                  width="18"
+                                                                  height="18"
+                                                                  viewBox="0 0 24 24"
+                                                                  fill="none"
+                                                                  stroke="currentColor"
+                                                                  strokeWidth="2"
+                                                                  strokeLinecap="round"
+                                                                  strokeLinejoin="round"
+                                                                  className={`text-slate-400 shrink-0 transition-transform duration-200 ${showOtherModes ? 'rotate-180' : ''}`}
+                                                              >
+                                                                  <path d="m6 9 6 6 6-6" />
+                                                              </svg>
+                                                          </button>
+
+                                                          {showOtherModes && (
+                                                              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-1 gap-2.5 animate-view-fade">
+                                                                  {otherModes.map(renderModeCard)}
+                                                              </div>
                                                           )}
                                                       </div>
-                                                      <p className="text-xs text-slate-400 mt-1 leading-snug">{desc}</p>
-                                                  </div>
-                                              </button>
+                                                  )}
+                                              </>
                                           );
-                                      })}
+                                      })()}
                                   </div>
 
                                   {/* Panneau de configuration du mode sélectionné */}
@@ -4558,30 +4675,56 @@
                                                       <button onClick={() => setWeekOffset(w => w + 1)} className="p-1.5 hover:bg-slate-800 rounded-lg text-slate-400 transition"><IconArrowRight size={18}/></button>
                                                   </div>
 
-                                                  <div className="flex justify-between">
-                                                      {weekDays.map((day) => {
-                                                          const loopHistDay = history[getHistoryKey(day.dateStr)];
-                                                          const loopDayIsStarted = loopHistDay !== undefined;
-                                                          const loopOffTimes = loopHistDay ? (loopHistDay.officialTimes || loopHistDay.times) : [];
-                                                          const loopDayIsCompleted = loopDayIsStarted && loopOffTimes.every(t => t !== null);
-                                                          const loopCurrentTimes = loopHistDay ? loopHistDay.times : [];
-                                                          const loopDayIsPerfect = loopDayIsCompleted && loopCurrentTimes.every(t => typeof t === 'number' || t === 'NA_solved' || (typeof t === 'string' && t.includes('_NA')));
-                                                          const isSelected = selectedDate === day.dateStr;
+                                                  <div className="flex justify-between gap-1">
+                                                  {weekDays.map((day) => {
+                                                      const loopHistDay = history[getHistoryKey(day.dateStr)];
+                                                      const loopDayIsStarted = loopHistDay !== undefined;
+                                                      const loopOffTimes = loopHistDay ? (loopHistDay.officialTimes || loopHistDay.times) : [];
+                                                      const loopDayIsCompleted = loopDayIsStarted && loopOffTimes.every(t => t !== null);
+                                                      const loopCurrentTimes = loopHistDay ? loopHistDay.times : [];
+                                                      const loopDayIsPerfect = loopDayIsCompleted && loopCurrentTimes.every(t => typeof t === 'number' || t === 'NA_solved' || (typeof t === 'string' && t.includes('_NA')));
+                                                      const isSelected = selectedDate === day.dateStr;
 
-                                                          let cls = "w-9 h-9 rounded-lg flex items-center justify-center font-semibold text-xs transition ";
-                                                          if (day.isFuture) cls += "bg-slate-900/50 text-slate-600 cursor-not-allowed border border-slate-800/60";
-                                                          else if (loopDayIsCompleted) cls += loopDayIsPerfect ? "bg-emerald-500/20 text-emerald-300 border border-emerald-500/40" : "bg-rose-500/20 text-rose-300 border border-rose-500/40";
-                                                          else if (loopDayIsStarted) cls += "bg-amber-500/20 text-amber-300 border border-amber-500/40";
-                                                          else cls += "bg-slate-900 text-slate-300 border border-slate-800 hover:border-slate-700";
-                                                          if (isSelected) cls += " ring-2 ring-amber-500";
+                                                      let boxCls = "w-8 h-8 sm:w-9 sm:h-9 rounded-lg flex items-center justify-center text-xs border transition-all ";
+                                                      let barCls = "bg-transparent";
 
-                                                          return (
-                                                              <button key={day.dateStr} disabled={day.isFuture} onClick={() => setSelectedDate(day.dateStr)} className={cls}>
-                                                                  {day.initial}
-                                                              </button>
-                                                          );
-                                                      })}
-                                                  </div>
+                                                      if (day.isFuture) {
+                                                          boxCls += "bg-slate-900/50 text-slate-600 opacity-50 cursor-not-allowed border-slate-800/60 font-medium";
+                                                      } else if (isSelected) {
+                                                          if (loopDayIsCompleted && loopDayIsPerfect) {
+                                                              boxCls += "bg-emerald-500 text-slate-950 border-emerald-500 font-extrabold shadow-md scale-105";
+                                                              barCls = "bg-emerald-500";
+                                                          } else if (loopDayIsCompleted) {
+                                                              boxCls += "bg-rose-500 text-white border-rose-500 font-extrabold shadow-md scale-105";
+                                                              barCls = "bg-rose-500";
+                                                          } else {
+                                                              boxCls += "bg-amber-500 text-slate-950 border-amber-500 font-extrabold shadow-md scale-105";
+                                                              barCls = "bg-amber-500";
+                                                          }
+                                                      } else if (loopDayIsCompleted) {
+                                                          boxCls += loopDayIsPerfect
+                                                              ? "bg-emerald-500/15 text-emerald-400 border-emerald-500/35 hover:border-emerald-500 font-semibold"
+                                                              : "bg-rose-500/15 text-rose-400 border-rose-500/35 hover:border-rose-500 font-semibold";
+                                                      } else if (loopDayIsStarted) {
+                                                          boxCls += "bg-amber-500/15 text-amber-400 border-amber-500/35 hover:border-amber-500 font-semibold";
+                                                      } else {
+                                                          boxCls += "bg-slate-900 text-slate-300 border-slate-800 hover:border-slate-700 font-semibold";
+                                                      }
+
+                                                      return (
+                                                          <button
+                                                              key={day.dateStr}
+                                                              type="button"
+                                                              disabled={day.isFuture}
+                                                              onClick={() => setSelectedDate(day.dateStr)}
+                                                              className="flex flex-col items-center gap-1 focus:outline-none"
+                                                          >
+                                                              <span className={boxCls}>{day.initial}</span>
+                                                              <span className={`w-4 h-1 rounded-full transition-all ${barCls}`} />
+                                                          </button>
+                                                      );
+                                                  })}
+                                              </div>
                                               </div>
 
                                               {isLoadingDB ? (
@@ -4827,185 +4970,343 @@
                               </div>
                           )}
 
-                          {/* ==================== ONGLET 3 : PROFIL & CHESS.COM ==================== */}
-                          {homeTab === 'profile' && (
-                              <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start animate-view-fade">
-                                  {/* Colonne gauche : Courbe Elo + Statistiques Thèmes */}
-                                  <div className="lg:col-span-6 space-y-6">
-                                      <div className="bg-slate-900/80 border border-slate-800 rounded-2xl p-5 sm:p-6 space-y-4">
-                                          <div>
-                                              <span className="text-[11px] font-semibold uppercase tracking-wider text-amber-400">Classement personnel</span>
-                                              <h2 className="text-xl font-bold text-slate-100 mt-0.5">Trajectoire Elo Tactique</h2>
-                                          </div>
+                          {/* ==================== ONGLET 3 : STATISTIQUES ==================== */}
+                          {homeTab === 'stats' && (() => {
+                              // Calcul des statistiques globales du mode Classique 5 minutes
+                              let classicTotal = 0;
+                              let classicOk = 0;
+                              let classicKo = 0;
+                              let classicSessions = 0;
+                              let classicPerfect = 0;
+                              let okTimeSum = 0;
+                              let okTimeCount = 0;
+                              const recentClassicDays = [];
 
-                                          <div className="grid grid-cols-3 gap-2.5">
-                                              <div className="bg-slate-950/70 p-3 rounded-xl border border-slate-800">
-                                                  <span className="text-[10px] uppercase text-slate-500 font-semibold block">Actuel</span>
-                                                  <span className="text-xl font-mono font-bold text-amber-400">{ratedState.elo}</span>
-                                              </div>
-                                              <div className="bg-slate-950/70 p-3 rounded-xl border border-slate-800">
-                                                  <span className="text-[10px] uppercase text-slate-500 font-semibold block">Record</span>
-                                                  <span className="text-xl font-mono font-bold text-slate-100">{ratedState.peakElo}</span>
-                                              </div>
-                                              <div className="bg-slate-950/70 p-3 rounded-xl border border-slate-800">
-                                                  <span className="text-[10px] uppercase text-slate-500 font-semibold block">Précision</span>
-                                                  <span className="text-xl font-mono font-bold text-emerald-400">
-                                                      {ratedState.played ? Math.round((ratedState.solved / ratedState.played) * 100) : 0}%
-                                                  </span>
-                                              </div>
-                                          </div>
+                              Object.entries(history || {}).forEach(([hKey, entry]) => {
+                                  if (!entry) return;
+                                  const arr = entry.officialTimes || entry.times || [];
+                                  if (!Array.isArray(arr) || arr.length === 0) return;
+                                  const played = arr.filter(t => t !== null && t !== undefined && t !== '');
+                                  if (played.length === 0) return;
 
-                                          <div className="bg-slate-950/60 p-3.5 rounded-xl border border-slate-800">
-                                              <EloSparkline compact={false} />
-                                              <div className="flex justify-between text-[11px] text-slate-500 font-mono mt-1">
-                                                  <span>{ratedState.played || 0} problèmes classés</span>
-                                                  <span>Objectif {targetElo} elo</span>
-                                              </div>
-                                          </div>
-										  
-										  {/* Identité / Pseudo du classement (verrouillé si compte Chess.com associé) */}
-                                          <div className="pt-3 border-t border-slate-800/80 space-y-2">
-                                              <div className="flex items-center justify-between gap-2">
-                                                  <span className="text-xs font-semibold text-slate-200">Nom affiché dans le classement</span>
-                                                  {linkedChessComUser && (
-                                                      <span className="text-[10px] font-mono text-amber-400">Lié à Chess.com</span>
-                                                  )}
+                                  const okItems = played.filter(t => !isFailedScore(t));
+                                  const koItems = played.filter(t => isFailedScore(t));
+
+                                  classicTotal += played.length;
+                                  classicOk += okItems.length;
+                                  classicKo += koItems.length;
+
+                                  okItems.forEach(t => {
+                                      if (typeof t === 'number') {
+                                          okTimeSum += t;
+                                          okTimeCount += 1;
+                                      }
+                                  });
+
+                                  if (arr.length === 5 && played.length === 5) {
+                                      classicSessions += 1;
+                                      if (okItems.length === 5) classicPerfect += 1;
+                                  }
+
+                                  const datePart = hKey.split('_')[0];
+                                  recentClassicDays.push({
+                                      key: hKey,
+                                      date: datePart,
+                                      times: arr.slice(0, 5),
+                                      okCount: okItems.length,
+                                      playedCount: played.length
+                                  });
+                              });
+
+                              recentClassicDays.sort((a, b) => b.date.localeCompare(a.date));
+                              const classicSuccessRate = classicTotal > 0 ? Math.round((classicOk / classicTotal) * 100) : 0;
+                              const classicAvgSec = okTimeCount > 0 ? Math.round(okTimeSum / okTimeCount) : null;
+
+                              return (
+                                  <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start animate-view-fade">
+                                      {/* Colonne gauche : Progression Elo + Précision par thème */}
+                                      <div className="lg:col-span-6 space-y-6">
+                                          <div className="bg-slate-900/80 border border-slate-800 rounded-2xl p-5 sm:p-6 space-y-4">
+                                              <div>
+                                                  <span className="text-[11px] font-semibold uppercase tracking-wider text-amber-400">Progression</span>
+                                                  <h2 className="text-xl font-bold text-slate-100 mt-0.5">Trajectoire Elo Tactique</h2>
                                               </div>
 
-                                              {linkedChessComUser ? (
-                                                  <div className="flex items-center justify-between gap-2 bg-slate-950/60 px-3 py-2.5 rounded-xl border border-slate-800">
-                                                      <div className="flex items-center gap-2 min-w-0">
-                                                          <IconUser size={15} className="text-amber-400 shrink-0" />
-                                                          <span className="text-sm font-bold text-slate-100 truncate">{linkedChessComUser}</span>
-                                                      </div>
-                                                      <span className="text-[11px] text-slate-400 flex items-center gap-1 shrink-0">
-                                                          <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><rect x="3" y="11" width="18" height="11" rx="2" ry="2"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/></svg>
-                                                          Automatique
+                                              <div className="grid grid-cols-3 gap-2.5">
+                                                  <div className="bg-slate-950/70 p-3 rounded-xl border border-slate-800">
+                                                      <span className="text-[10px] uppercase text-slate-500 font-semibold block">Actuel</span>
+                                                      <span className="text-xl font-mono font-bold text-amber-400">{ratedState.elo}</span>
+                                                  </div>
+                                                  <div className="bg-slate-950/70 p-3 rounded-xl border border-slate-800">
+                                                      <span className="text-[10px] uppercase text-slate-500 font-semibold block">Record</span>
+                                                      <span className="text-xl font-mono font-bold text-slate-100">{ratedState.peakElo}</span>
+                                                  </div>
+                                                  <div className="bg-slate-950/70 p-3 rounded-xl border border-slate-800">
+                                                      <span className="text-[10px] uppercase text-slate-500 font-semibold block">Précision</span>
+                                                      <span className="text-xl font-mono font-bold text-emerald-400">
+                                                          {ratedState.played ? Math.round((ratedState.solved / ratedState.played) * 100) : 0}%
                                                       </span>
                                                   </div>
+                                              </div>
+
+                                              <div className="bg-slate-950/60 p-3.5 rounded-xl border border-slate-800">
+                                                  <EloSparkline compact={false} />
+                                                  <div className="flex justify-between text-[11px] text-slate-500 font-mono mt-1">
+                                                      <span>{ratedState.played || 0} problèmes classés</span>
+                                                      <span>Objectif {targetElo}</span>
+                                                  </div>
+                                              </div>
+                                          </div>
+
+                                          <div className="bg-slate-900/80 border border-slate-800 rounded-2xl p-5 sm:p-6 space-y-4">
+                                              <div className="flex justify-between items-center">
+                                                  <h3 className="text-base font-bold text-slate-100">Précision par thème Lichess</h3>
+                                                  <span className="text-xs font-mono text-slate-500">Top {Math.min(5, sortedThemeStats.length)} priorités</span>
+                                              </div>
+                                              {sortedThemeStats.length === 0 ? (
+                                                  <p className="text-xs text-slate-400">Résolvez quelques problèmes pour afficher votre profil thématique détaillé.</p>
                                               ) : (
-                                                  <div className="flex items-center gap-2">
-                                                      {isEditingUsername ? (
-                                                          <>
-                                                              <input
-                                                                  type="text"
-                                                                  value={username}
-                                                                  onChange={handleUsernameChange}
-                                                                  onKeyDown={e => { if (e.key === 'Enter') handleSaveProfileUsername(); }}
-                                                                  maxLength={24}
-                                                                  autoFocus
-                                                                  placeholder="Votre pseudo..."
-                                                                  className="flex-1 bg-slate-950 border border-slate-700 focus:border-amber-500 rounded-xl px-3 py-2 text-sm font-semibold text-slate-100 outline-none"
-                                                              />
-                                                              <button
-                                                                  type="button"
-                                                                  onClick={handleSaveProfileUsername}
-                                                                  className="px-3.5 py-2 bg-amber-500 hover:bg-amber-400 text-slate-950 rounded-xl text-xs font-bold transition shrink-0"
-                                                              >
-                                                                  Valider
-                                                              </button>
-                                                          </>
-                                                      ) : (
-                                                          <div className="w-full flex items-center justify-between gap-2 bg-slate-950/60 px-3 py-2 rounded-xl border border-slate-800">
-                                                              <div className="flex items-center gap-2 min-w-0">
-                                                                  <IconUser size={15} className="text-slate-400 shrink-0" />
-                                                                  <span className="text-sm font-bold text-slate-100 truncate">{username}</span>
+                                                  <div className="space-y-2.5">
+                                                      {sortedThemeStats.slice(0, 5).map(([k, v]) => {
+                                                          const pct = Math.round((v.solved / v.total) * 100);
+                                                          return (
+                                                              <div key={k} className="space-y-1">
+                                                                  <div className="flex justify-between text-xs">
+                                                                      <span className="text-slate-300 font-medium">{THEME_LABELS[k]?.label || k}</span>
+                                                                      <span className="font-mono text-slate-400">{pct}% ({v.solved}/{v.total})</span>
+                                                                  </div>
+                                                                  <div className="w-full h-1.5 bg-slate-950 rounded-full overflow-hidden">
+                                                                      <div className={`h-full rounded-full ${pct >= 70 ? 'bg-emerald-500' : (pct >= 45 ? 'bg-amber-500' : 'bg-rose-500')}`} style={{ width: `${Math.max(4, pct)}%` }}></div>
+                                                                  </div>
                                                               </div>
-                                                              <button
-                                                                  type="button"
-                                                                  onClick={() => setIsEditingUsername(true)}
-                                                                  className="px-3 py-1.5 bg-slate-900 hover:bg-slate-800 border border-slate-800 rounded-lg text-xs font-semibold text-slate-300 transition shrink-0"
-                                                              >
-                                                                  Modifier
-                                                              </button>
-                                                          </div>
-                                                      )}
+                                                          );
+                                                      })}
                                                   </div>
                                               )}
                                           </div>
-
-                                          {/* Réglage rapide : Objectif Elo (plancher = Elo actuel) + Palier auto */}
-                                          <div className="pt-3 border-t border-slate-800/80 space-y-3">
-                                              <div className="flex items-center justify-between gap-2">
-                                                  <div>
-                                                      <span className="text-xs font-semibold text-slate-200 block">Objectif Elo</span>
-                                                      <span className="text-[11px] text-slate-400">
-                                                          {ratedState.elo >= targetElo
-                                                              ? `Cap des ${targetElo} atteint`
-                                                              : `Encore ${targetElo - ratedState.elo} pts à gagner`}
-                                                      </span>
-                                                  </div>
-                                                  <div className="flex items-center gap-1.5">
-                                                      <button
-                                                          type="button"
-                                                          disabled={targetElo <= minTargetElo}
-                                                          onClick={() => updateTargetElo(targetElo - 50)}
-                                                          className="w-8 h-8 rounded-lg bg-slate-950 hover:bg-slate-800 disabled:opacity-35 disabled:cursor-not-allowed border border-slate-800 font-mono font-bold text-sm text-slate-300 transition"
-                                                      >
-                                                          -
-                                                      </button>
-                                                      <input
-                                                          type="number"
-                                                          min={minTargetElo}
-                                                          max="3200"
-                                                          step="50"
-                                                          value={targetEloInput}
-                                                          onChange={e => setTargetEloInput(e.target.value)}
-                                                          onBlur={() => updateTargetElo(targetEloInput)}
-                                                          onKeyDown={e => { if (e.key === 'Enter') e.target.blur(); }}
-                                                          className="w-20 h-8 text-center rounded-lg bg-slate-950 border border-slate-800 focus:border-amber-500 font-mono font-bold text-sm text-amber-400 outline-none"
-                                                      />
-                                                      <button
-                                                          type="button"
-                                                          disabled={targetElo >= 3200}
-                                                          onClick={() => updateTargetElo(targetElo + 50)}
-                                                          className="w-8 h-8 rounded-lg bg-slate-950 hover:bg-slate-800 disabled:opacity-35 disabled:cursor-not-allowed border border-slate-800 font-mono font-bold text-sm text-slate-300 transition"
-                                                      >
-                                                          +
-                                                      </button>
-                                                  </div>
-                                              </div>
-
-                                              <div className="flex items-center justify-between gap-2 bg-slate-950/60 px-3 py-2 rounded-lg border border-slate-800 text-[11px]">
-                                                  <span className="text-slate-400 truncate">
-                                                      Palier auto : <strong className="text-amber-400">{activeTier.label}</strong> ({activeTier.packSubtitle})
-                                                  </span>
-                                                  <span className="font-mono text-slate-400 shrink-0">
-                                                      {activeTier.calcGuardSec}s min.
-                                                  </span>
-                                              </div>
-                                          </div>
                                       </div>
 
-                                      <div className="bg-slate-900/80 border border-slate-800 rounded-2xl p-5 sm:p-6 space-y-4">
-                                          <div className="flex justify-between items-center">
-                                              <h3 className="text-base font-bold text-slate-100">Précision par thème Lichess</h3>
-                                              <span className="text-xs font-mono text-slate-500">Top {Math.min(5, sortedThemeStats.length)} priorités</span>
+                                      {/* Colonne droite : Suivi des problèmes du mode Classique */}
+                                      <div className="lg:col-span-6 bg-slate-900/80 border border-slate-800 rounded-2xl p-5 sm:p-6 space-y-5">
+                                          <div className="flex items-start justify-between gap-2">
+                                              <div>
+                                                  <span className="text-[11px] font-semibold uppercase tracking-wider text-amber-400">Bilan quotidien</span>
+                                                  <h2 className="text-xl font-bold text-slate-100 mt-0.5">Mode Classique 5 minutes</h2>
+                                              </div>
+                                              <span className="text-xs font-mono text-slate-400 shrink-0">
+                                                  {classicSessions} session{classicSessions > 1 ? 's' : ''}
+                                              </span>
                                           </div>
-                                          {sortedThemeStats.length === 0 ? (
-                                              <p className="text-xs text-slate-400">Résolvez quelques problèmes pour afficher votre profil thématique détaillé.</p>
-                                          ) : (
-                                              <div className="space-y-2.5">
-                                                  {sortedThemeStats.slice(0, 5).map(([k, v]) => {
-                                                      const pct = Math.round((v.solved / v.total) * 100);
-                                                      return (
-                                                          <div key={k} className="space-y-1">
-                                                              <div className="flex justify-between text-xs">
-                                                                  <span className="text-slate-300 font-medium">{THEME_LABELS[k]?.label || k}</span>
-                                                                  <span className="font-mono text-slate-400">{pct}% ({v.solved}/{v.total})</span>
+
+                                          {/* Compteurs Total / OK / KO */}
+                                          <div className="grid grid-cols-3 gap-2.5">
+                                              <div className="bg-slate-950/70 p-3 rounded-xl border border-slate-800">
+                                                  <span className="text-[10px] uppercase text-slate-500 font-semibold block">Résolus</span>
+                                                  <span className="text-xl font-mono font-bold text-slate-100">{classicTotal}</span>
+                                              </div>
+                                              <div className="bg-slate-950/70 p-3 rounded-xl border border-emerald-500/30">
+                                                  <span className="text-[10px] uppercase text-emerald-400 font-semibold block">OK</span>
+                                                  <span className="text-xl font-mono font-bold text-emerald-400">{classicOk}</span>
+                                              </div>
+                                              <div className="bg-slate-950/70 p-3 rounded-xl border border-rose-500/30">
+                                                  <span className="text-[10px] uppercase text-rose-400 font-semibold block">KO</span>
+                                                  <span className="text-xl font-mono font-bold text-rose-400">{classicKo}</span>
+                                              </div>
+                                          </div>
+
+                                          {/* Barre de répartition OK / KO */}
+                                          <div className="bg-slate-950/60 p-3.5 rounded-xl border border-slate-800 space-y-2">
+                                              <div className="flex justify-between items-center text-xs">
+                                                  <span className="font-semibold text-slate-300">Taux de réussite officiel</span>
+                                                  <span className="font-mono font-bold text-amber-400">{classicSuccessRate}%</span>
+                                              </div>
+                                              <div className="w-full h-2.5 bg-slate-950 rounded-full overflow-hidden flex border border-slate-800">
+                                                  {classicTotal > 0 ? (
+                                                      <>
+                                                          <div className="h-full bg-emerald-500 transition-all" style={{ width: `${(classicOk / classicTotal) * 100}%` }} />
+                                                          <div className="h-full bg-rose-500 transition-all" style={{ width: `${(classicKo / classicTotal) * 100}%` }} />
+                                                      </>
+                                                  ) : (
+                                                      <div className="h-full w-0" />
+                                                  )}
+                                              </div>
+                                              <div className="flex justify-between text-[11px] font-mono text-slate-400 pt-0.5">
+                                                  <span>Sans-faute (5/5) : <strong className="text-slate-200">{classicPerfect}</strong></span>
+                                                  <span>Temps moy. OK : <strong className="text-slate-200">{classicAvgSec !== null ? formatTime(classicAvgSec) : '--'}</strong></span>
+                                              </div>
+                                          </div>
+
+                                          {/* Historique des 5 dernières sessions Classique */}
+                                          <div className="space-y-2.5">
+                                              <div className="flex justify-between items-center text-xs">
+                                                  <span className="font-semibold text-slate-300">Dernières sessions</span>
+                                                  <span className="font-mono text-[11px] text-slate-500">{Math.min(5, recentClassicDays.length)} récentes</span>
+                                              </div>
+                                              {recentClassicDays.length === 0 ? (
+                                                  <p className="text-xs text-slate-400 bg-slate-950/60 p-3.5 rounded-xl border border-slate-800">
+                                                      Jouez une série Classique 5 minutes pour voir apparaître votre historique OK / KO.
+                                                  </p>
+                                              ) : (
+                                                  <div className="space-y-2">
+                                                      {recentClassicDays.slice(0, 5).map(day => (
+                                                          <div key={day.key} className="flex items-center justify-between gap-3 bg-slate-950/60 px-3 py-2 rounded-xl border border-slate-800">
+                                                              <span className="font-mono text-xs text-slate-300">{day.date}</span>
+                                                              <div className="flex items-center gap-1">
+                                                                  {day.times.map((t, i) => {
+                                                                      const isKo = isFailedScore(t);
+                                                                      const isOk = t !== null && t !== undefined && t !== '' && !isKo;
+                                                                      return (
+                                                                          <span
+                                                                              key={i}
+                                                                              className={`w-5 h-5 rounded flex items-center justify-center text-[10px] font-mono font-bold border ${
+                                                                                  isOk
+                                                                                      ? 'bg-emerald-500/20 border-emerald-500/40 text-emerald-400'
+                                                                                      : (isKo ? 'bg-rose-500/20 border-rose-500/40 text-rose-400' : 'bg-slate-900 border-slate-800 text-slate-600')
+                                                                              }`}
+                                                                          >
+                                                                              {i + 1}
+                                                                          </span>
+                                                                      );
+                                                                  })}
                                                               </div>
-                                                              <div className="w-full h-1.5 bg-slate-950 rounded-full overflow-hidden">
-                                                                  <div className={`h-full rounded-full ${pct >= 70 ? 'bg-emerald-500' : (pct >= 45 ? 'bg-amber-500' : 'bg-rose-500')}`} style={{ width: `${Math.max(4, pct)}%` }}></div>
-                                                              </div>
+                                                              <span className={`font-mono text-xs font-bold w-9 text-right ${day.okCount === 5 ? 'text-emerald-400' : 'text-slate-300'}`}>
+                                                                  {day.okCount}/{day.playedCount}
+                                                              </span>
                                                           </div>
-                                                      );
-                                                  })}
+                                                      ))}
+                                                  </div>
+                                              )}
+                                          </div>
+                                      </div>
+                                  </div>
+                              );
+                          })()}
+
+                          {/* ==================== ONGLET 4 : PROFIL ==================== */}
+                          {homeTab === 'profile' && (
+                              <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start animate-view-fade">
+                                  {/* Colonne gauche : Nom dans le classement + Objectif Elo */}
+                                  <div className="lg:col-span-6 bg-slate-900/80 border border-slate-800 rounded-2xl p-5 sm:p-6 space-y-5">
+                                      <div>
+                                          <span className="text-[11px] font-semibold uppercase tracking-wider text-amber-400">Paramètres joueur</span>
+                                          <h2 className="text-xl font-bold text-slate-100 mt-0.5">Identité & Objectif</h2>
+                                      </div>
+
+                                      {/* Identité / Pseudo du classement (verrouillé si compte Chess.com associé) */}
+                                      <div className="space-y-2">
+                                          <div className="flex items-center justify-between gap-2">
+                                              <span className="text-xs font-semibold text-slate-200">Nom affiché dans le classement</span>
+                                              {linkedChessComUser && (
+                                                  <span className="text-[10px] font-mono text-amber-400">Lié à Chess.com</span>
+                                              )}
+                                          </div>
+
+                                          {linkedChessComUser ? (
+                                              <div className="flex items-center justify-between gap-2 bg-slate-950/60 px-3 py-2.5 rounded-xl border border-slate-800">
+                                                  <div className="flex items-center gap-2 min-w-0">
+                                                      <IconUser size={15} className="text-amber-400 shrink-0" />
+                                                      <span className="text-sm font-bold text-slate-100 truncate">{linkedChessComUser}</span>
+                                                  </div>
+                                                  <span className="text-[11px] text-slate-400 flex items-center gap-1 shrink-0">
+                                                      <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><rect x="3" y="11" width="18" height="11" rx="2" ry="2"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/></svg>
+                                                      Automatique
+                                                  </span>
+                                              </div>
+                                          ) : (
+                                              <div className="flex items-center gap-2">
+                                                  {isEditingUsername ? (
+                                                      <>
+                                                          <input
+                                                              type="text"
+                                                              value={username}
+                                                              onChange={handleUsernameChange}
+                                                              onKeyDown={e => { if (e.key === 'Enter') handleSaveProfileUsername(); }}
+                                                              maxLength={24}
+                                                              autoFocus
+                                                              placeholder="Votre pseudo..."
+                                                              className="flex-1 bg-slate-950 border border-slate-700 focus:border-amber-500 rounded-xl px-3 py-2 text-sm font-semibold text-slate-100 outline-none"
+                                                          />
+                                                          <button
+                                                              type="button"
+                                                              onClick={handleSaveProfileUsername}
+                                                              className="px-3.5 py-2 bg-amber-500 hover:bg-amber-400 text-slate-950 rounded-xl text-xs font-bold transition shrink-0"
+                                                          >
+                                                              Valider
+                                                          </button>
+                                                      </>
+                                                  ) : (
+                                                      <div className="w-full flex items-center justify-between gap-2 bg-slate-950/60 px-3 py-2 rounded-xl border border-slate-800">
+                                                          <div className="flex items-center gap-2 min-w-0">
+                                                              <IconUser size={15} className="text-slate-400 shrink-0" />
+                                                              <span className="text-sm font-bold text-slate-100 truncate">{username}</span>
+                                                          </div>
+                                                          <button
+                                                              type="button"
+                                                              onClick={() => setIsEditingUsername(true)}
+                                                              className="px-3 py-1.5 bg-slate-900 hover:bg-slate-800 border border-slate-800 rounded-lg text-xs font-semibold text-slate-300 transition shrink-0"
+                                                          >
+                                                              Modifier
+                                                          </button>
+                                                      </div>
+                                                  )}
                                               </div>
                                           )}
                                       </div>
+
+                                      {/* Réglage rapide : Objectif Elo (plancher = Elo actuel) + Palier auto */}
+                                      <div className="pt-4 border-t border-slate-800/80 space-y-3">
+                                          <div className="flex items-center justify-between gap-2">
+                                              <div>
+                                                  <span className="text-xs font-semibold text-slate-200 block">Objectif Elo</span>
+                                                  <span className="text-[11px] text-slate-400">
+                                                      {ratedState.elo >= targetElo
+                                                          ? `Cap des ${targetElo} atteint`
+                                                          : `Encore ${targetElo - ratedState.elo} pts à gagner (actuel : ${ratedState.elo})`}
+                                                  </span>
+                                              </div>
+                                              <div className="flex items-center gap-1.5">
+                                                  <button
+                                                      type="button"
+                                                      disabled={targetElo <= minTargetElo}
+                                                      onClick={() => updateTargetElo(targetElo - 50)}
+                                                      className="w-8 h-8 rounded-lg bg-slate-950 hover:bg-slate-800 disabled:opacity-35 disabled:cursor-not-allowed border border-slate-800 font-mono font-bold text-sm text-slate-300 transition"
+                                                  >
+                                                      -
+                                                  </button>
+                                                  <input
+                                                      type="number"
+                                                      min={minTargetElo}
+                                                      max="3200"
+                                                      step="50"
+                                                      value={targetEloInput}
+                                                      onChange={e => setTargetEloInput(e.target.value)}
+                                                      onBlur={() => updateTargetElo(targetEloInput)}
+                                                      onKeyDown={e => { if (e.key === 'Enter') e.target.blur(); }}
+                                                      className="w-20 h-8 text-center rounded-lg bg-slate-950 border border-slate-800 focus:border-amber-500 font-mono font-bold text-sm text-amber-400 outline-none"
+                                                  />
+                                                  <button
+                                                      type="button"
+                                                      disabled={targetElo >= 3200}
+                                                      onClick={() => updateTargetElo(targetElo + 50)}
+                                                      className="w-8 h-8 rounded-lg bg-slate-950 hover:bg-slate-800 disabled:opacity-35 disabled:cursor-not-allowed border border-slate-800 font-mono font-bold text-sm text-slate-300 transition"
+                                                  >
+                                                      +
+                                                  </button>
+                                              </div>
+                                          </div>
+
+                                          <div className="flex items-center justify-between gap-2 bg-slate-950/60 px-3 py-2 rounded-lg border border-slate-800 text-[11px]">
+                                              <span className="text-slate-400 truncate">
+                                                  Palier auto : <strong className="text-amber-400">{activeTier.label}</strong> ({activeTier.packSubtitle})
+                                              </span>
+                                              <span className="font-mono text-slate-400 shrink-0">
+                                                  {activeTier.calcGuardSec}s min.
+                                              </span>
+                                          </div>
+                                      </div>
                                   </div>
 
-                                  {/* Colonne droite : Connexion & Gaffes Chess.com */}
+                                  {/* Colonne droite : Synchronisation Chess.com */}
                                   <div className="lg:col-span-6 bg-slate-900/80 border border-slate-800 rounded-2xl p-5 sm:p-6 space-y-5">
                                       <div className="flex justify-between items-start">
                                           <div>
