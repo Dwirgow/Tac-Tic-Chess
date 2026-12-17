@@ -3872,19 +3872,40 @@
               );
           };
 		  
-		  // Graphique Radar (toile d'araignée) à pointes variables selon les thèmes Lichess résolus
+		  // Graphique Radar (toile d'araignée) grand format optimisé mobile & ordinateur
           const ThemeRadarChart = () => {
+              const splitRadarLabel = (raw) => {
+                  const clean = (raw || '')
+                      .replace(' (4+ cps)', '')
+                      .replace(' (3 coups)', '')
+                      .replace('intermédiaire', 'interméd.');
+                  if (clean.length <= 10 || !clean.includes(' ')) return [clean];
+                  const words = clean.split(' ');
+                  const mid = Math.floor(clean.length / 2);
+                  let bestIdx = 1;
+                  let bestDiff = 999;
+                  for (let i = 1; i < words.length; i++) {
+                      const l1 = words.slice(0, i).join(' ');
+                      const l2 = words.slice(i).join(' ');
+                      const diff = Math.abs(l1.length - l2.length) + Math.abs(l1.length - mid) * 0.2;
+                      if (diff < bestDiff) {
+                          bestDiff = diff;
+                          bestIdx = i;
+                      }
+                  }
+                  return [words.slice(0, bestIdx).join(' '), words.slice(bestIdx).join(' ')];
+              };
+
               const playedThemes = Object.entries(themeStats)
                   .filter(([k, v]) => THEME_LABELS[k] && v.total >= 1)
                   .sort((a, b) => b[1].total - a[1].total);
 
               const axes = playedThemes.slice(0, 8).map(([k, v]) => {
                   const rawLabel = THEME_LABELS[k].label;
-                  const shortLabel = rawLabel.length > 16 ? `${rawLabel.slice(0, 15)}…` : rawLabel;
                   return {
                       key: k,
                       fullLabel: rawLabel,
-                      label: shortLabel,
+                      lines: splitRadarLabel(rawLabel),
                       solved: v.solved,
                       total: v.total,
                       pct: Math.round((v.solved / v.total) * 100)
@@ -3894,7 +3915,7 @@
               const n = axes.length;
               if (n < 3) {
                   return (
-                      <div className="bg-slate-900/80 border border-slate-800 rounded-2xl p-5 sm:p-6 space-y-3">
+                      <div className="bg-slate-900/80 border border-slate-800 rounded-2xl p-4 sm:p-6 space-y-3">
                           <div className="flex justify-between items-center">
                               <div>
                                   <span className="text-[11px] font-semibold uppercase tracking-wider text-amber-400">Profil tactique</span>
@@ -3909,16 +3930,18 @@
                   );
               }
 
-              const W = 420;
-              const H = 300;
-              const cx = 210;
-              const cy = 150;
-              const R = 82;
-              const R_lbl = 100;
+              // Format carré 340x344 quasi 1:1 avec l'écran mobile (toile ~3x plus grande en surface)
+              const W = 340;
+              const H = 344;
+              const cx = 170;
+              const cy = 174;
+              const R = 102;
+              const R_lbl = 114;
               const levels = [0.25, 0.5, 0.75, 1];
+              const startAngle = -Math.PI / 2 + ((n === 4 || n === 8) ? Math.PI / n : 0);
 
               const getPt = (idx, ratio, radius = R) => {
-                  const angle = -Math.PI / 2 + (2 * Math.PI * idx) / n;
+                  const angle = startAngle + (2 * Math.PI * idx) / n;
                   return {
                       x: cx + radius * ratio * Math.cos(angle),
                       y: cy + radius * ratio * Math.sin(angle),
@@ -3928,14 +3951,14 @@
               };
 
               const dataPoints = axes.map((a, i) => {
-                  const ratio = Math.max(0.08, a.pct / 100);
+                  const ratio = Math.max(0.1, a.pct / 100);
                   return { ...getPt(i, ratio, R), axis: a };
               });
               const polygonStr = dataPoints.map(p => `${p.x.toFixed(1)},${p.y.toFixed(1)}`).join(' ');
 
               return (
-                  <div className="bg-slate-900/80 border border-slate-800 rounded-2xl p-5 sm:p-6 space-y-3">
-                      <div className="flex items-start justify-between gap-2">
+                  <div className="bg-slate-900/80 border border-slate-800 rounded-2xl px-3 py-4 sm:p-6 space-y-3">
+                      <div className="flex items-start justify-between gap-2 px-1 sm:px-0">
                           <div>
                               <span className="text-[11px] font-semibold uppercase tracking-wider text-amber-400">Profil tactique</span>
                               <h3 className="text-base font-bold text-slate-100 mt-0.5">Radar des thèmes Lichess</h3>
@@ -3943,10 +3966,10 @@
                           <span className="text-xs font-mono text-slate-500 shrink-0">{n} pointes actives</span>
                       </div>
 
-                      <div className="bg-slate-950/60 p-2 sm:p-3 rounded-xl border border-slate-800">
-                          <svg viewBox={`0 0 ${W} ${H}`} className="w-full h-auto overflow-visible">
-                              {/* Grilles concentriques */}
-                              <g className="text-slate-500" opacity="0.28">
+                      <div className="bg-slate-950/60 px-0.5 py-2 sm:p-3.5 rounded-xl border border-slate-800">
+                          <svg viewBox={`0 0 ${W} ${H}`} className="w-full max-w-[440px] mx-auto h-auto block select-none">
+                              {/* Grilles concentriques renforcées */}
+                              <g className="text-slate-500" opacity="0.38">
                                   {levels.map((lvl, li) => {
                                       const ringPts = axes.map((_, i) => {
                                           const p = getPt(i, lvl, R);
@@ -3958,8 +3981,8 @@
                                               points={ringPts}
                                               fill="none"
                                               stroke="currentColor"
-                                              strokeWidth={li === levels.length - 1 ? '1.25' : '0.9'}
-                                              strokeDasharray={li === levels.length - 1 ? undefined : '2 3'}
+                                              strokeWidth={li === levels.length - 1 ? '1.5' : '1'}
+                                              strokeDasharray={li === levels.length - 1 ? undefined : '2.5 3'}
                                           />
                                       );
                                   })}
@@ -3973,30 +3996,56 @@
                                               x2={end.x.toFixed(1)}
                                               y2={end.y.toFixed(1)}
                                               stroke="currentColor"
-                                              strokeWidth="0.9"
+                                              strokeWidth="1"
                                           />
                                       );
                                   })}
                               </g>
 
                               {/* Repères 50% et 100% */}
-                              <text x={cx + 4} y={cy - R * 0.5 + 3} fontSize="8" fill="currentColor" className="text-slate-500 font-mono">50%</text>
-                              <text x={cx + 4} y={cy - R + 8} fontSize="8" fill="currentColor" className="text-slate-500 font-mono">100%</text>
+                              <text x={cx + 5} y={cy - R * 0.5 + 3} fontSize="9.5" fontWeight="600" fill="currentColor" className="text-slate-500 font-mono">50%</text>
+                              <text x={cx + 5} y={cy - R + 10} fontSize="9.5" fontWeight="600" fill="currentColor" className="text-slate-500 font-mono">100%</text>
 
                               {/* Surface de réussite */}
                               <polygon
                                   points={polygonStr}
-                                  fill="rgba(245, 158, 11, 0.22)"
+                                  fill="rgba(245, 158, 11, 0.26)"
                                   stroke="#f59e0b"
-                                  strokeWidth="2.2"
+                                  strokeWidth="2.6"
                                   strokeLinejoin="round"
                               />
 
-                              {/* Sommets interactifs + libellés */}
+                              {/* Sommets interactifs + libellés multi-lignes lisibles sur mobile */}
                               {dataPoints.map((p, i) => {
+                                  const tip = getPt(i, 1, R);
                                   const lp = getPt(i, 1, R_lbl);
-                                  const anchor = Math.abs(lp.cos) < 0.22 ? 'middle' : (lp.cos > 0 ? 'start' : 'end');
-                                  const dyOffset = lp.sin < -0.6 ? -6 : (lp.sin > 0.6 ? 8 : 0);
+                                  const scoreText = `${p.axis.pct}% (${p.axis.solved}/${p.axis.total})`;
+                                  const maxChars = Math.max(...p.axis.lines.map(l => l.length), scoreText.length);
+                                  const estWidth = maxChars * 6.1;
+
+                                  let lx = lp.x;
+                                  let anchor = 'middle';
+                                  if (Math.abs(lp.cos) >= 0.24) {
+                                      if (lp.cos > 0) {
+                                          anchor = 'start';
+                                          if (lx + estWidth > W - 3) lx = Math.max(tip.x + 5, W - 3 - estWidth);
+                                      } else {
+                                          anchor = 'end';
+                                          if (lx - estWidth < 3) lx = Math.min(tip.x - 5, 3 + estWidth);
+                                      }
+                                  }
+
+                                  const lineH = 12.5;
+                                  const totalLines = p.axis.lines.length + 1;
+                                  let firstY;
+                                  if (lp.sin < -0.55) {
+                                      firstY = lp.y - 2 - (totalLines - 1) * lineH;
+                                  } else if (lp.sin > 0.55) {
+                                      firstY = lp.y + 9;
+                                  } else {
+                                      firstY = lp.y + 3 - ((totalLines - 1) * lineH) / 2;
+                                  }
+
                                   const dotColor = p.axis.pct >= 70 ? '#10b981' : (p.axis.pct >= 45 ? '#f59e0b' : '#f43f5e');
                                   const pctClass = p.axis.pct >= 70 ? 'text-emerald-400' : (p.axis.pct >= 45 ? 'text-amber-400' : 'text-rose-400');
 
@@ -4011,28 +4060,34 @@
                                           className="cursor-pointer"
                                       >
                                           <title>{`${p.axis.fullLabel} : ${p.axis.pct}% (${p.axis.solved}/${p.axis.total}) — Cliquer pour s'entraîner`}</title>
-                                          <circle cx={p.x} cy={p.y} r="4.2" fill={dotColor} stroke="#0f172a" strokeWidth="1.5" />
+                                          {/* Zone tactile élargie pour le pouce sur téléphone */}
+                                          <circle cx={tip.x} cy={tip.y} r="18" fill="transparent" />
+                                          <circle cx={p.x} cy={p.y} r="5.2" fill={dotColor} stroke="#0f172a" strokeWidth="1.75" />
+
+                                          {p.axis.lines.map((lineStr, li) => (
+                                              <text
+                                                  key={li}
+                                                  x={lx.toFixed(1)}
+                                                  y={(firstY + li * lineH).toFixed(1)}
+                                                  textAnchor={anchor}
+                                                  fontSize="11.5"
+                                                  fontWeight="700"
+                                                  fill="currentColor"
+                                                  className="text-slate-200"
+                                              >
+                                                  {lineStr}
+                                              </text>
+                                          ))}
                                           <text
-                                              x={lp.x.toFixed(1)}
-                                              y={(lp.y + dyOffset).toFixed(1)}
+                                              x={lx.toFixed(1)}
+                                              y={(firstY + p.axis.lines.length * lineH).toFixed(1)}
                                               textAnchor={anchor}
-                                              fontSize="10"
-                                              fontWeight="600"
-                                              fill="currentColor"
-                                              className="text-slate-200"
-                                          >
-                                              {p.axis.label}
-                                          </text>
-                                          <text
-                                              x={lp.x.toFixed(1)}
-                                              y={(lp.y + dyOffset + 12).toFixed(1)}
-                                              textAnchor={anchor}
-                                              fontSize="9.5"
+                                              fontSize="11"
                                               fontWeight="700"
                                               fill="currentColor"
                                               className={`font-mono ${pctClass}`}
                                           >
-                                              {p.axis.pct}% ({p.axis.solved}/{p.axis.total})
+                                              {scoreText}
                                           </text>
                                       </g>
                                   );
@@ -4040,8 +4095,8 @@
                           </svg>
                       </div>
 
-                      <p className="text-[11px] text-slate-400 text-center">
-                          Astuce : cliquez sur un thème du radar pour lancer directement une série de 10 problèmes sur ce motif.
+                      <p className="text-[11px] text-slate-400 text-center px-1">
+                          Astuce : touchez un thème du radar pour lancer directement une série de 10 problèmes sur ce motif.
                       </p>
                   </div>
               );
