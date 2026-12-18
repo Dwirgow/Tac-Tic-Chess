@@ -1284,40 +1284,6 @@
 
               if (crossedBySolving) {
                   const reachedGoal = targetElo;
-                  const nextGoal = Math.max(currElo + 50, computeDefaultTargetElo(currElo));
-                  setTargetElo(nextGoal);
-                  setTargetEloInput(String(nextGoal));
-                  localStorage.setItem('tactic_target_elo', String(nextGoal));
-                  setMilestoneNextInput(String(nextGoal));
-                  setMilestoneModal({
-                      reachedGoal,
-                      newElo: currElo,
-                      delta: ratedState.lastDelta,
-                      suggestedGoal: nextGoal
-                  });
-              } else if (targetElo < minTargetElo) {
-                  const nextGoal = computeDefaultTargetElo(currElo);
-                  setTargetElo(nextGoal);
-                  setTargetEloInput(String(nextGoal));
-                  localStorage.setItem('tactic_target_elo', String(nextGoal));
-              }
-          }, [ratedState.elo, ratedState.lastDelta, minTargetElo, targetElo]);
-
-          // Installation PWA hors-ligne
-          const [deferredPwaPrompt, setDeferredPwaPrompt] = useState(null);
-          const [isPwaInstalled, setIsPwaInstalled] = useState(() =>
-              window.matchMedia('(display-mode: standalone)').matches || window.navigator.standalone === true
-          );
-
-          useEffect(() => {
-              const prevElo = prevEloForMilestoneRef.current;
-              const currElo = ratedState.elo;
-              prevEloForMilestoneRef.current = currElo;
-
-              const crossedBySolving = prevElo < targetElo && currElo >= targetElo && ratedState.lastDelta !== null && ratedState.lastDelta > 0;
-
-              if (crossedBySolving) {
-                  const reachedGoal = targetElo;
                   const nextGoal = roundTargetElo(Math.max(currElo + 50, computeDefaultTargetElo(currElo)), currElo + 1);
                   setTargetElo(nextGoal);
                   setTargetEloInput(String(nextGoal));
@@ -1357,7 +1323,7 @@
 
           // Seuls les modes de réflexion font évoluer l'Elo
           const shouldUpdateElo = (mode = gameMode, phase = routineSession?.phase, practice = isPracticeMode) => {
-              if (mode === 'routine' && (phase === 2 || phase === 3)) return true;
+              if (mode === 'routine' && (phase === 2 || phase === 3 || phase === 4)) return true;
               if (mode === 'daily' && !practice) return true;
               if (mode === 'themes') return true;
               return false;
@@ -1728,24 +1694,24 @@
               initPuzzle(idx, themesSession.puzzles);
           };
 
-          // 4. ROUTINE QUOTIDIENNE GUIDÉE (3 ÉTAPES CLAIRES + SAUVEGARDE CONTINUE)
+          // 4. ROUTINE QUOTIDIENNE GUIDÉE (4 ÉTAPES : ÉCHAUFFEMENT, CALCUL, FAIBLESSES, FINALES)
           const startGuidedRoutine = async () => {
               const allDbs = await loadAllDatabases();
               const isLong = routineConfig.duration === 45;
               const calcCount = isLong ? 7 : 5;
-              const techCount = isLong ? 5 : 4;
+              const stepCount = isLong ? 5 : 3;
               const userElo = ratedState.elo;
 
-              // Étape 1 : Échauffement fluide (~220 pts sous ton Elo)
+              // Étape 1 : Échauffement fluide (~220 pts sous ton Elo, 3 min)
               const warmupPool = pickCustomPuzzles(allDbs, {
                   targetElo: Math.max(600, userElo - 220),
                   spread: 200,
                   count: 35,
                   excludeIds: (ratedState.seenIds || []).slice(-80)
               });
-
-              // Étape 2 : Calcul Pur (~120 pts au-dessus de ton Elo, thèmes adaptés au palier)
               const usedWarmupIds = warmupPool.map(p => p.id);
+
+              // Étape 2 : Calcul profond (~120 pts au-dessus de ton Elo, thèmes adaptés au palier)
               const phase2List = pickCustomPuzzles(allDbs, {
                   targetElo: userElo + 120,
                   spread: 180,
@@ -1753,19 +1719,37 @@
                   filterFn: (p) => (p.themes || []).some(t => activeTier.routineCalcThemes.includes(t)),
                   excludeIds: [...(ratedState.seenIds || []), ...usedWarmupIds]
               });
+              const usedPhase2Ids = phase2List.map(p => p.id);
 
-              // Étape 3 : Gaffes Chess.com + Finales & Points faibles adaptés au palier
-              const unmasteredCC = shuffleArray(chessComPuzzles.filter(p => !p.mastered), Date.now().toString()).slice(0, 2);
-              const weakTags = [...getWeakestThemes(), ...activeTier.endgameThemes];
-              const neededLichess = Math.max(1, techCount - unmasteredCC.length);
-              const phase3Lichess = pickCustomPuzzles(allDbs, {
+              // Étape 3 : Faiblesses ciblées (uniquement vos motifs faibles Lichess, sans gaffes Chess.com ni finales)
+              const endgameTagSet = new Set(['endgame', 'rookEndgame', 'pawnEndgame', 'bishopEndgame', 'knightEndgame', 'queenEndgame']);
+              const rawWeakTags = getWeakestThemes().filter(t => !endgameTagSet.has(t));
+              const fallbackWeakTags = activeTier.defaultWeakThemes.filter(t => !endgameTagSet.has(t));
+              const weakTags = rawWeakTags.length > 0
+                  ? rawWeakTags
+                  : (fallbackWeakTags.length > 0 ? fallbackWeakTags : getWeakestThemes());
+
+              const phase3List = pickCustomPuzzles(allDbs, {
                   targetElo: userElo,
                   spread: 180,
-                  count: neededLichess,
+                  count: stepCount,
                   filterFn: (p) => (p.themes || []).some(t => weakTags.includes(t)),
-                  excludeIds: [...(ratedState.seenIds || []), ...usedWarmupIds, ...phase2List.map(p => p.id)]
+                  excludeIds: [...(ratedState.seenIds || []), ...usedWarmupIds, ...usedPhase2Ids]
               });
-              const phase3List = [...unmasteredCC, ...phase3Lichess];
+              const usedPhase3Ids = phase3List.map(p => p.id);
+
+              // Étape 4 : Finales techniques (uniquement des finales adaptées au palier)
+              const endgameTags = activeTier.endgameThemes?.length
+                  ? activeTier.endgameThemes
+                  : ['endgame', 'rookEndgame', 'pawnEndgame'];
+
+              const phase4List = pickCustomPuzzles(allDbs, {
+                  targetElo: userElo,
+                  spread: 180,
+                  count: stepCount,
+                  filterFn: (p) => (p.themes || []).some(t => endgameTags.includes(t) || endgameTagSet.has(t)),
+                  excludeIds: [...(ratedState.seenIds || []), ...usedWarmupIds, ...usedPhase2Ids, ...usedPhase3Ids]
+              });
 
               const sessionObj = {
                   status: 'playing',
@@ -1780,8 +1764,10 @@
                   phase1Puzzles: warmupPool,
                   phase2Puzzles: phase2List,
                   phase3Puzzles: phase3List,
+                  phase4Puzzles: phase4List,
                   calcResults: Array(phase2List.length).fill(null),
                   techResults: Array(phase3List.length).fill(null),
+                  endgameResults: Array(phase4List.length).fill(null),
                   eloStart: userElo
               };
 
@@ -1798,7 +1784,9 @@
               if (!routineSession || routineSession.status !== 'playing') return;
               const activeList = routineSession.phase === 1
                   ? routineSession.phase1Puzzles
-                  : (routineSession.phase === 2 ? routineSession.phase2Puzzles : routineSession.phase3Puzzles);
+                  : (routineSession.phase === 2
+                      ? routineSession.phase2Puzzles
+                      : (routineSession.phase === 3 ? routineSession.phase3Puzzles : routineSession.phase4Puzzles));
               if (!activeList || activeList.length === 0) return;
 
               const idx = Math.min(routineSession.currentIndex || 0, activeList.length - 1);
@@ -1835,7 +1823,9 @@
               setCalcGuardBypass(false);
 
               if (nextPhase === 2) {
-			  recordModeSessionComplete('routine', { warmupOnly: true, warmupScore: currentSess.warmupScore || 0 });
+                  if (typeof recordModeSessionComplete === 'function') {
+                      recordModeSessionComplete('routine', { warmupOnly: true, warmupScore: currentSess.warmupScore || 0 });
+                  }
                   const updated = { ...currentSess, phase: 2, currentIndex: 0, warmupRemaining: 0 };
                   saveRoutineSession(updated);
                   setDailyPuzzles(updated.phase2Puzzles);
@@ -1847,13 +1837,21 @@
                   setDailyPuzzles(updated.phase3Puzzles);
                   setGlobalTime(0);
                   initPuzzle(0, updated.phase3Puzzles);
+              } else if (nextPhase === 4 && currentSess.phase4Puzzles?.length) {
+                  const updated = { ...currentSess, phase: 4, currentIndex: 0 };
+                  saveRoutineSession(updated);
+                  setDailyPuzzles(updated.phase4Puzzles);
+                  setGlobalTime(0);
+                  initPuzzle(0, updated.phase4Puzzles);
               } else {
                   markRoutineStreakToday();
-				  recordModeSessionComplete('routine', {
-					eloDelta: ratedState.elo - (currentSess.eloStart || ratedState.elo),
-					warmupScore: currentSess.warmupScore || 0,
-						dedupeKey: `routine_${currentSess.eloStart}_${currentSess.phase2Puzzles?.[0]?.id || ''}`
-				  });
+                  if (typeof recordModeSessionComplete === 'function') {
+                      recordModeSessionComplete('routine', {
+                          eloDelta: ratedState.elo - (currentSess.eloStart || ratedState.elo),
+                          warmupScore: currentSess.warmupScore || 0,
+                          dedupeKey: `routine_${currentSess.eloStart}_${currentSess.phase2Puzzles?.[0]?.id || ''}`
+                      });
+                  }
                   const completedSess = { ...currentSess, status: 'completed', eloEnd: ratedState.elo };
                   saveRoutineSession(completedSess);
                   setIsAnalysisActive(false);
@@ -3187,6 +3185,13 @@
                         nextRes[currentPuzzleIdx] = 'failed';
                         return { ...prev, techResults: nextRes, currentIndex: currentPuzzleIdx };
                     });
+                } else if (routineSession.phase === 4) {
+                    saveRoutineSession(prev => {
+                        if (!prev) return prev;
+                        const nextRes = [...(prev.endgameResults || [])];
+                        nextRes[currentPuzzleIdx] = 'failed';
+                        return { ...prev, endgameResults: nextRes, currentIndex: currentPuzzleIdx };
+                    });
                 }
             } else if (gameMode === 'themes' && themesSession) {
                 const nextRes = [...(themesSession.results || [])];
@@ -3533,6 +3538,13 @@
                             nextRes[currentPuzzleIdx] = 'solved';
                             return { ...prev, techResults: nextRes, currentIndex: currentPuzzleIdx };
                         });
+                    } else if (routineSession.phase === 4) {
+                        saveRoutineSession(prev => {
+                            if (!prev) return prev;
+                            const nextRes = [...(prev.endgameResults || [])];
+                            nextRes[currentPuzzleIdx] = 'solved';
+                            return { ...prev, endgameResults: nextRes, currentIndex: currentPuzzleIdx };
+                        });
                     }
                 }
                 setIsAnimating(true);
@@ -3694,10 +3706,10 @@
 
             if (gameMode === 'chesscom' && chessComSession) {
                 if (nextIdx < dailyPuzzles.length) {
-					recordModeSessionComplete('chesscom');
                     saveChessComSession({ ...chessComSession, currentIndex: nextIdx });
                     initPuzzle(nextIdx, dailyPuzzles);
                 } else {
+                    recordModeSessionComplete('chesscom');
                     saveChessComSession({ ...chessComSession, status: 'completed' });
                     setIsAnalysisActive(false);
                     if (engineWorker) engineWorker.postMessage('stop');
@@ -3853,6 +3865,278 @@
           const [homeTab, setHomeTab] = useState('today');
           const [activeModeCard, setActiveModeCard] = useState('routine');
           const [showOtherModes, setShowOtherModes] = useState(false);
+		  // ==================== VISITE GUIDÉE PROJECTEUR (SPOTLIGHT) ====================
+          const GUIDED_TOUR_STEPS = [
+              {
+                  id: 'header',
+                  tab: 'today',
+                  selector: '[data-tour="header"]',
+                  badge: 'Navigation & réglages',
+                  title: 'Bienvenue sur TAC-TIC Chess',
+                  text: "Retrouvez ici les 4 onglets principaux, votre Elo tactique mis à jour en temps réel et l'icône d'engrenage (thème clair/sombre, pièces, sons et mode hors-ligne)."
+              },
+              {
+                  id: 'today',
+                  tab: 'today',
+                  selector: '[data-tour="today-routine"]',
+                  badge: 'Rituel quotidien',
+                  title: 'Votre séance Objectif Elo',
+                  text: "Choisissez Format Court ou Format Long pour enchaîner les 4 étapes guidées (échauffement, calcul profond, faiblesses et finales). Juste à côté : le Défi 5 minutes et vos gaffes Chess.com."
+              },
+              {
+                  id: 'modes',
+                  tab: 'modes',
+                  selector: '[data-tour="modes-list"]',
+                  badge: 'Classé vs Libre',
+                  title: 'Tous les modes d’entraînement',
+                  text: "Les 3 modes « Classé » font évoluer votre Elo tactique. Dépliez « Autres modes » pour accéder aux modes hors classement : Gaffes Chess.com, Pic Vert, Puzzle Rush et Survie."
+              },
+              {
+                  id: 'stats',
+                  tab: 'stats',
+                  selector: '[data-tour="stats-coach"]',
+                  badge: 'Analyse personnalisée',
+                  title: 'Conseil du coach & bilans',
+                  text: "Le coach identifie automatiquement votre priorité du moment. Juste en dessous : votre radar Forces & Faiblesses (touchez un motif pour le travailler) et vos bilans dépliables."
+              },
+              {
+                  id: 'profile',
+                  tab: 'profile',
+                  selector: '[data-tour="profile-card"]',
+                  badge: 'Personnalisation',
+                  title: 'Objectif Elo & Chess.com',
+                  text: "Ajustez votre objectif Elo par paliers de 50 et synchronisez vos parties Chess.com (dans le bloc voisin) pour transformer vos erreurs de partie en exercices ciblés."
+              }
+          ];
+
+          const [tourStep, setTourStep] = useState(null);
+          const [tourRect, setTourRect] = useState(null);
+
+          const startGuidedTour = () => {
+              setShowSettings(false);
+              setView('home');
+              setHomeTab('today');
+              setShowOtherModes(false);
+              setTourRect(null);
+              setTourStep(0);
+          };
+
+          const closeGuidedTour = () => {
+              setTourStep(null);
+              setTourRect(null);
+              localStorage.setItem('tactic_tour_done', 'true');
+          };
+
+          // Déclenchement automatique unique après la fenêtre "Bonjour et bienvenue"
+          useEffect(() => {
+              if (!showOnboarding && view === 'home' && tourStep === null && !localStorage.getItem('tactic_tour_done')) {
+                  const t = setTimeout(() => {
+                      setHomeTab('today');
+                      setShowOtherModes(false);
+                      setTourStep(0);
+                  }, 320);
+                  return () => clearTimeout(t);
+              }
+          }, [showOnboarding, view]);
+
+          // Changement d'onglet automatique, défilement, clavier et mesure du cadre Projecteur
+          useEffect(() => {
+              if (tourStep === null) return;
+              const step = GUIDED_TOUR_STEPS[tourStep];
+              if (!step) return;
+
+              if (view !== 'home') setView('home');
+              if (homeTab !== step.tab) setHomeTab(step.tab);
+              if (step.id === 'modes') setShowOtherModes(false);
+
+              const measureTarget = (doScroll = false) => {
+                  const el = document.querySelector(step.selector);
+                  if (!el) {
+                      setTourRect(null);
+                      return;
+                  }
+                  if (doScroll) {
+                      if (step.id === 'header') {
+                          window.scrollTo({ top: 0, behavior: 'smooth' });
+                      } else {
+                          el.scrollIntoView({ behavior: 'smooth', block: 'center' });
+                      }
+                  }
+                  const r = el.getBoundingClientRect();
+                  setTourRect({ top: r.top, left: r.left, width: r.width, height: r.height });
+              };
+
+              const t1 = setTimeout(() => measureTarget(true), 80);
+              const t2 = setTimeout(() => measureTarget(false), 320);
+              const t3 = setTimeout(() => measureTarget(false), 580);
+
+              const onViewportChange = () => measureTarget(false);
+              const onTourKey = (e) => {
+                  if (e.key === 'Escape') closeGuidedTour();
+                  else if (e.key === 'ArrowRight') {
+                      if (tourStep >= GUIDED_TOUR_STEPS.length - 1) closeGuidedTour();
+                      else setTourStep(s => s + 1);
+                  } else if (e.key === 'ArrowLeft' && tourStep > 0) {
+                      setTourStep(s => Math.max(0, s - 1));
+                  }
+              };
+
+              window.addEventListener('resize', onViewportChange);
+              window.addEventListener('scroll', onViewportChange, true);
+              window.addEventListener('keydown', onTourKey);
+
+              return () => {
+                  clearTimeout(t1);
+                  clearTimeout(t2);
+                  clearTimeout(t3);
+                  window.removeEventListener('resize', onViewportChange);
+                  window.removeEventListener('scroll', onViewportChange, true);
+                  window.removeEventListener('keydown', onTourKey);
+              };
+          }, [tourStep, homeTab, view]);
+
+          const renderGuidedTourOverlay = () => {
+              if (tourStep === null || view !== 'home') return null;
+              const step = GUIDED_TOUR_STEPS[tourStep];
+              if (!step) return null;
+
+              const totalSteps = GUIDED_TOUR_STEPS.length;
+              const isLast = tourStep === totalSteps - 1;
+              const vw = window.innerWidth || 390;
+              const vh = window.innerHeight || 780;
+              const pad = 6;
+
+              const hasTarget = tourRect && tourRect.width > 0 && tourRect.height > 0;
+              const holeTop = hasTarget ? Math.max(4, Math.min(vh - 4, tourRect.top - pad)) : 0;
+              const holeLeft = hasTarget ? Math.max(4, Math.min(vw - 4, tourRect.left - pad)) : 0;
+              const holeRight = hasTarget ? Math.max(holeLeft, Math.min(vw - 4, tourRect.left + tourRect.width + pad)) : 0;
+              const holeBottom = hasTarget ? Math.max(holeTop, Math.min(vh - 4, tourRect.top + tourRect.height + pad)) : 0;
+              const holeW = holeRight - holeLeft;
+              const holeH = holeBottom - holeTop;
+
+              const blurPanelStyle = {
+                  backgroundColor: 'rgba(2, 6, 23, 0.62)',
+                  backdropFilter: 'blur(3.5px)',
+                  WebkitBackdropFilter: 'blur(3.5px)'
+              };
+
+              // Position intelligente de la bulle explicative (sous la cible, au-dessus, ou ancrée en bas sur petit écran)
+              const cardW = Math.min(368, vw - 24);
+              const estCardH = 215;
+              const targetCenterX = hasTarget ? (holeLeft + holeW / 2) : (vw / 2);
+              const cardLeft = Math.max(12, Math.min(vw - cardW - 12, targetCenterX - cardW / 2));
+
+              let cardStyle = { width: `${cardW}px`, left: `${cardLeft}px` };
+              if (!hasTarget) {
+                  cardStyle = { width: `${cardW}px`, left: '50%', top: '50%', transform: 'translate(-50%, -50%)' };
+              } else if (vh - holeBottom >= estCardH + 16) {
+                  cardStyle.top = `${holeBottom + 12}px`;
+              } else if (holeTop >= estCardH + 16) {
+                  cardStyle.bottom = `${vh - holeTop + 12}px`;
+              } else {
+                  cardStyle.bottom = '16px';
+              }
+
+              return (
+                  <div className="fixed inset-0 z-[270] pointer-events-auto">
+                      {/* Voile sombre flouté autour de la zone éclairée (4 volets pour ne pas flouter la cible) */}
+                      {hasTarget ? (
+                          <>
+                              <div className="fixed left-0 right-0 top-0 transition-all duration-200" style={{ ...blurPanelStyle, height: `${holeTop}px` }} />
+                              <div className="fixed left-0 right-0 bottom-0 transition-all duration-200" style={{ ...blurPanelStyle, top: `${holeBottom}px` }} />
+                              <div className="fixed left-0 transition-all duration-200" style={{ ...blurPanelStyle, top: `${holeTop}px`, height: `${holeH}px`, width: `${holeLeft}px` }} />
+                              <div className="fixed right-0 transition-all duration-200" style={{ ...blurPanelStyle, top: `${holeTop}px`, height: `${holeH}px`, left: `${holeRight}px` }} />
+                              {/* Halo ambre autour de l'élément mis en avant */}
+                              <div
+                                  className="fixed pointer-events-none rounded-2xl border-2 border-amber-400 transition-all duration-200"
+                                  style={{
+                                      top: `${holeTop}px`,
+                                      left: `${holeLeft}px`,
+                                      width: `${holeW}px`,
+                                      height: `${holeH}px`,
+                                      boxShadow: '0 0 0 4px rgba(245, 158, 11, 0.22)'
+                                  }}
+                              />
+                          </>
+                      ) : (
+                          <div className="fixed inset-0" style={blurPanelStyle} />
+                      )}
+
+                      {/* Bulle explicative */}
+                      <div
+                          className="fixed z-[275] bg-slate-900 border border-amber-500/60 rounded-2xl p-4 sm:p-5 shadow-2xl space-y-3.5 animate-view-fade"
+                          style={cardStyle}
+                      >
+                          <div className="flex items-start justify-between gap-2">
+                              <div className="min-w-0">
+                                  <span className="text-[10px] font-semibold uppercase tracking-wider text-amber-400 block">
+                                      Visite guidée · {tourStep + 1}/{totalSteps} · {step.badge}
+                                  </span>
+                                  <h3 className="text-base font-bold text-slate-100 mt-0.5">
+                                      {step.title}
+                                  </h3>
+                              </div>
+                              <button
+                                  type="button"
+                                  onClick={closeGuidedTour}
+                                  title="Fermer la visite guidée"
+                                  className="p-1 rounded-lg text-slate-400 hover:text-slate-100 hover:bg-slate-800 transition shrink-0"
+                              >
+                                  <IconX size={16} />
+                              </button>
+                          </div>
+
+                          <p className="text-xs text-slate-300 leading-relaxed">
+                              {step.text}
+                          </p>
+
+                          {/* Points d'avancement */}
+                          <div className="flex items-center gap-1.5">
+                              {GUIDED_TOUR_STEPS.map((s, idx) => (
+                                  <span
+                                      key={s.id}
+                                      className={`h-1.5 rounded-full transition-all ${
+                                          idx === tourStep
+                                              ? 'w-5 bg-amber-400'
+                                              : (idx < tourStep ? 'w-2 bg-emerald-500' : 'w-2 bg-slate-700')
+                                      }`}
+                                  />
+                              ))}
+                          </div>
+
+                          {/* Actions : Passer / Précédent / Suivant */}
+                          <div className="flex items-center justify-between gap-2 pt-1">
+                              <button
+                                  type="button"
+                                  onClick={closeGuidedTour}
+                                  className="text-xs font-medium text-slate-400 hover:text-slate-200 px-2 py-1.5 rounded-lg transition"
+                              >
+                                  Passer
+                              </button>
+                              <div className="flex items-center gap-2">
+                                  {tourStep > 0 && (
+                                      <button
+                                          type="button"
+                                          onClick={() => setTourStep(s => Math.max(0, s - 1))}
+                                          className="px-3 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-200 text-xs font-semibold border border-slate-700 transition"
+                                      >
+                                          Précédent
+                                      </button>
+                                  )}
+                                  <button
+                                      type="button"
+                                      onClick={() => isLast ? closeGuidedTour() : setTourStep(s => s + 1)}
+                                      className="px-3.5 py-2 rounded-xl bg-amber-500 hover:bg-amber-400 text-slate-950 text-xs font-bold transition flex items-center gap-1"
+                                  >
+                                      <span>{isLast ? "C'est parti !" : 'Suivant'}</span>
+                                      {!isLast && <IconArrowRight size={14} />}
+                                  </button>
+                              </div>
+                          </div>
+                      </div>
+                  </div>
+              );
+          };
 
           // Ouvre automatiquement le volet si on revient d'un mode non classé
           useEffect(() => {
@@ -4059,6 +4343,20 @@
                                           </button>
                                       ))}
                                   </div>
+                              </div>
+							  
+							  <div className="pt-3 border-t border-slate-800/80 flex items-center justify-between gap-3">
+                                  <div className="flex items-center gap-2 text-xs text-slate-400">
+                                      <IconTarget size={15} className="text-amber-400 shrink-0" />
+                                      <span>Découverte de l'application (5 étapes)</span>
+                                  </div>
+                                  <button
+                                      type="button"
+                                      onClick={startGuidedTour}
+                                      className="px-2.5 py-1.5 rounded-lg bg-slate-950 hover:bg-slate-800 border border-slate-800 text-[11px] font-semibold text-amber-400 transition shrink-0"
+                                  >
+                                      Revoir le guide
+                                  </button>
                               </div>
 
                               <div className="pt-3 border-t border-slate-800/80 flex items-center justify-between gap-3">
@@ -4789,10 +5087,10 @@
                   {
                       key: 'routine',
                       title: `Objectif ${targetElo} elo`,
-					  ranked: true,
-                      desc: 'Parcours guidé en 3 étapes',
+                      ranked: true,
+                      desc: 'Parcours guidé en 4 étapes : échauffement, calcul, faiblesses et finales',
                       Icon: IconTarget,
-                      badge: hasActiveRoutine ? `Étape ${routineSession.phase}/3` : (doneToday ? 'Terminé' : null)
+                      badge: hasActiveRoutine ? `Étape ${routineSession.phase}/${routineSession.phase4Puzzles ? 4 : 3}` : (doneToday ? 'Terminé' : null)
                   },
 				  {
                       key: 'daily',
@@ -4851,7 +5149,7 @@
               return (
                   <div className="min-h-screen w-full bg-slate-950 bg-[radial-gradient(ellipse_at_top,_rgba(245,158,11,0.05),_transparent_55%)] text-slate-100 pb-16">
                       {/* BARRE SUPÉRIEURE ÉPURÉE */}
-                      <header className="sticky top-0 z-30 backdrop-blur-md bg-slate-950/85 border-b border-slate-800/80 safe-top">
+                      <header data-tour="header" className="sticky top-0 z-30 backdrop-blur-md bg-slate-950/85 border-b border-slate-800/80 safe-top">
                           <div className="max-w-5xl mx-auto px-4 sm:px-6 h-16 flex items-center justify-between gap-3">
                               <div className="flex items-center gap-3">
                                   <div className="w-8 h-8 rounded-lg bg-amber-500/15 border border-amber-500/40 flex items-center justify-center text-amber-400">
@@ -4945,8 +5243,8 @@
                           {/* ==================== ONGLET 1 : AUJOURD'HUI ==================== */}
                           {homeTab === 'today' && (
                               <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start animate-view-fade">
-                                  {/* Colonne gauche : Objectif {targetElo} elo*/}
-                                  <div className="lg:col-span-7 bg-slate-900/80 border border-slate-800 rounded-2xl p-5 sm:p-6 space-y-5">
+                                  {/* Colonne gauche : Objectif {targetElo} elo */}
+                                  <div data-tour="today-routine" className="lg:col-span-7 bg-slate-900/80 border border-slate-800 rounded-2xl p-5 sm:p-6 space-y-5">
                                       <div className="flex items-start justify-between gap-3">
                                           <div>
                                               <span className="text-[11px] font-semibold uppercase tracking-wider text-amber-400">Entraînement structuré</span>
@@ -4967,28 +5265,36 @@
                                                       Séance en cours ({routineSession.duration === 45 ? 'Format Long' : 'Format Court'})
                                                   </span>
                                                   <span className="text-xs font-mono text-slate-400">
-                                                      {routineSession.phase === 1 && `Étape 1/3 · ${formatTime(routineSession.warmupRemaining || 180)}`}
-                                                      {routineSession.phase === 2 && `Étape 2/3 · ${(routineSession.currentIndex || 0) + 1}/${routineSession.phase2Puzzles?.length}`}
-                                                      {routineSession.phase === 3 && `Étape 3/3 · ${(routineSession.currentIndex || 0) + 1}/${routineSession.phase3Puzzles?.length}`}
+                                                      {routineSession.phase === 1 && `Étape 1/${routineSession.phase4Puzzles ? 4 : 3} · ${formatTime(routineSession.warmupRemaining || 180)}`}
+                                                      {routineSession.phase === 2 && `Étape 2/${routineSession.phase4Puzzles ? 4 : 3} · ${(routineSession.currentIndex || 0) + 1}/${routineSession.phase2Puzzles?.length}`}
+                                                      {routineSession.phase === 3 && `Étape 3/${routineSession.phase4Puzzles ? 4 : 3} · ${(routineSession.currentIndex || 0) + 1}/${routineSession.phase3Puzzles?.length}`}
+                                                      {routineSession.phase === 4 && `Étape 4/4 · ${(routineSession.currentIndex || 0) + 1}/${routineSession.phase4Puzzles?.length}`}
                                                   </span>
                                               </div>
 
                                               <div className="text-sm font-medium text-slate-200">
                                                   {routineSession.phase === 1 && `Échauffement tactique (${routineSession.warmupScore || 0} résolus)`}
                                                   {routineSession.phase === 2 && `Calcul profond sans limite de temps`}
-                                                  {routineSession.phase === 3 && `Gaffes personnelles & finales ciblées`}
+                                                  {routineSession.phase === 3 && `Travail ciblé sur vos motifs faibles`}
+                                                  {routineSession.phase === 4 && `Finales techniques sans limite de temps`}
                                               </div>
 
                                               {routineSession.phase >= 2 && (
                                                   <div className="space-y-1.5">
-                                                      <div className="text-[11px] text-slate-500 font-medium">Calcul profond</div>
+                                                      <div className="text-[11px] text-slate-500 font-medium">2. Calcul profond</div>
                                                       {renderMiniSquares(routineSession.calcResults)}
                                                   </div>
                                               )}
-                                              {routineSession.phase === 3 && (
+                                              {routineSession.phase >= 3 && (
                                                   <div className="space-y-1.5">
-                                                      <div className="text-[11px] text-slate-500 font-medium">Ciblé & Finales</div>
+                                                      <div className="text-[11px] text-slate-500 font-medium">3. Faiblesses ciblées</div>
                                                       {renderMiniSquares(routineSession.techResults)}
+                                                  </div>
+                                              )}
+                                              {routineSession.phase === 4 && (
+                                                  <div className="space-y-1.5">
+                                                      <div className="text-[11px] text-slate-500 font-medium">4. Finales techniques</div>
+                                                      {renderMiniSquares(routineSession.endgameResults)}
                                                   </div>
                                               )}
 
@@ -5055,10 +5361,17 @@
                                                   </div>
                                                   <div className="py-3.5 flex items-start justify-between gap-4">
                                                       <div>
-                                                          <div className="text-xs font-semibold text-slate-200">3. Gaffes & Finales techniques</div>
-                                                          <div className="text-xs text-slate-400 mt-0.5">Vos erreurs Chess.com ({unmasteredCount} en file) et motifs faibles</div>
+                                                          <div className="text-xs font-semibold text-slate-200">3. Faiblesses ciblées</div>
+                                                          <div className="text-xs text-slate-400 mt-0.5">Vos motifs tactiques les plus faibles (~{ratedState.elo} Elo) · Impact Elo</div>
                                                       </div>
-                                                      <span className="text-xs font-mono text-slate-400 shrink-0">{routineConfig.duration === 45 ? '5' : '4'} prob.</span>
+                                                      <span className="text-xs font-mono text-slate-400 shrink-0">{routineConfig.duration === 45 ? '5' : '3'} prob.</span>
+                                                  </div>
+                                                  <div className="py-3.5 flex items-start justify-between gap-4">
+                                                      <div>
+                                                          <div className="text-xs font-semibold text-slate-200">4. Finales techniques</div>
+                                                          <div className="text-xs text-slate-400 mt-0.5">Finales pratiques adaptées au palier {activeTier.label} · Impact Elo</div>
+                                                      </div>
+                                                      <span className="text-xs font-mono text-slate-400 shrink-0">{routineConfig.duration === 45 ? '5' : '3'} prob.</span>
                                                   </div>
                                               </div>
 
@@ -5263,7 +5576,7 @@
                               <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start animate-view-fade">
                                   {/* Grille de sélection des 5 modes */}
                                   {/* Colonne de sélection : Modes classés + volet déroulant Autres Modes */}
-                                  <div className="lg:col-span-5 space-y-2.5">
+                                  <div data-tour="modes-list" className="lg:col-span-5 space-y-2.5">
                                       {(() => {
                                           const rankedModes = MODES_CATALOG.filter(m => m.ranked);
                                           const otherModes = MODES_CATALOG.filter(m => !m.ranked);
@@ -5387,116 +5700,131 @@
                                               </div>
 
                                               {hasActiveRoutine ? (
-                                                  <div className="bg-slate-950/80 p-4 sm:p-5 rounded-xl border border-slate-800 space-y-4">
-                                                      <div className="flex justify-between items-center">
-                                                          <span className="text-xs font-semibold text-amber-400">
-                                                              Séance en cours ({routineSession.duration === 45 ? 'Format Long' : 'Format Court'})
-                                                          </span>
-                                                          <span className="text-xs font-mono text-slate-400">
-                                                              {routineSession.phase === 1 && `Étape 1/3 · ${formatTime(routineSession.warmupRemaining || 180)}`}
-                                                              {routineSession.phase === 2 && `Étape 2/3 · ${(routineSession.currentIndex || 0) + 1}/${routineSession.phase2Puzzles?.length}`}
-                                                              {routineSession.phase === 3 && `Étape 3/3 · ${(routineSession.currentIndex || 0) + 1}/${routineSession.phase3Puzzles?.length}`}
-                                                          </span>
-                                                      </div>
+                                          <div className="bg-slate-950/80 p-4 sm:p-5 rounded-xl border border-slate-800 space-y-4">
+                                              <div className="flex justify-between items-center">
+                                                  <span className="text-xs font-semibold text-amber-400">
+                                                      Séance en cours ({routineSession.duration === 45 ? 'Format Long' : 'Format Court'})
+                                                  </span>
+                                                  <span className="text-xs font-mono text-slate-400">
+                                                      {routineSession.phase === 1 && `Étape 1/${routineSession.phase4Puzzles ? 4 : 3} · ${formatTime(routineSession.warmupRemaining || 180)}`}
+                                                      {routineSession.phase === 2 && `Étape 2/${routineSession.phase4Puzzles ? 4 : 3} · ${(routineSession.currentIndex || 0) + 1}/${routineSession.phase2Puzzles?.length}`}
+                                                      {routineSession.phase === 3 && `Étape 3/${routineSession.phase4Puzzles ? 4 : 3} · ${(routineSession.currentIndex || 0) + 1}/${routineSession.phase3Puzzles?.length}`}
+                                                      {routineSession.phase === 4 && `Étape 4/4 · ${(routineSession.currentIndex || 0) + 1}/${routineSession.phase4Puzzles?.length}`}
+                                                  </span>
+                                              </div>
 
-                                                      <div className="text-sm font-medium text-slate-200">
-                                                          {routineSession.phase === 1 && `Échauffement tactique (${routineSession.warmupScore || 0} résolus)`}
-                                                          {routineSession.phase === 2 && `Calcul profond sans limite de temps`}
-                                                          {routineSession.phase === 3 && `Gaffes personnelles & finales ciblées`}
-                                                      </div>
+                                              <div className="text-sm font-medium text-slate-200">
+                                                  {routineSession.phase === 1 && `Échauffement tactique (${routineSession.warmupScore || 0} résolus)`}
+                                                  {routineSession.phase === 2 && `Calcul profond sans limite de temps`}
+                                                  {routineSession.phase === 3 && `Travail ciblé sur vos motifs faibles`}
+                                                  {routineSession.phase === 4 && `Finales techniques sans limite de temps`}
+                                              </div>
 
-                                                      {routineSession.phase >= 2 && (
-                                                          <div className="space-y-1.5">
-                                                              <div className="text-[11px] text-slate-500 font-medium">Calcul profond</div>
-                                                              {renderMiniSquares(routineSession.calcResults)}
-                                                          </div>
-                                                      )}
-                                                      {routineSession.phase === 3 && (
-                                                          <div className="space-y-1.5">
-                                                              <div className="text-[11px] text-slate-500 font-medium">Ciblé & Finales</div>
-                                                              {renderMiniSquares(routineSession.techResults)}
-                                                          </div>
-                                                      )}
-
-                                                      <div className="pt-1 flex flex-col sm:flex-row gap-2.5">
-                                                          <button
-                                                              onClick={() => { setGameMode('routine'); resumeGuidedRoutine(); }}
-                                                              className="flex-1 py-3 px-4 bg-amber-500 hover:bg-amber-400 text-slate-950 rounded-xl font-bold text-sm transition flex items-center justify-center gap-2"
-                                                          >
-                                                              <IconPlay size={16} /> Reprendre la séance
-                                                          </button>
-                                                          <button
-                                                              onClick={() => {
-                                                                  if (pendingConfirm === 'reset_routine_m') {
-                                                                      saveRoutineSession(null);
-                                                                      setPendingConfirm(null);
-                                                                  } else {
-                                                                      setPendingConfirm('reset_routine_m');
-                                                                  }
-                                                              }}
-                                                              className={`py-3 px-4 rounded-xl font-semibold text-xs border transition ${
-                                                                  pendingConfirm === 'reset_routine_m'
-                                                                      ? 'bg-rose-500/15 border-rose-500/50 text-rose-300'
-                                                                      : 'bg-slate-900 hover:bg-slate-800 text-slate-400 hover:text-rose-300 border-slate-800'
-                                                              }`}
-                                                          >
-                                                              {pendingConfirm === 'reset_routine_m' ? 'Confirmer ?' : 'Réinitialiser'}
-                                                          </button>
-                                                      </div>
+                                              {routineSession.phase >= 2 && (
+                                                  <div className="space-y-1.5">
+                                                      <div className="text-[11px] text-slate-500 font-medium">2. Calcul profond</div>
+                                                      {renderMiniSquares(routineSession.calcResults)}
                                                   </div>
-                                              ) : (
-                                                  <>
-                                                      <div className="flex bg-slate-950 p-1 rounded-xl border border-slate-800">
-                                                          {[30, 45].map(min => (
-                                                              <button
-                                                                  key={min}
-                                                                  onClick={() => {
-                                                                      const u = { ...routineConfig, duration: min };
-                                                                      setRoutineConfig(u);
-                                                                      localStorage.setItem('tactic_routine_meta', JSON.stringify(u));
-                                                                  }}
-                                                                  className={`flex-1 py-2 rounded-lg font-semibold text-xs transition ${
-                                                                      routineConfig.duration === min ? 'bg-slate-800 text-slate-100 border border-slate-700' : 'text-slate-400 hover:text-slate-200'
-                                                                  }`}
-                                                              >
-                                                                  {min === 30 ? 'Format Court' : 'Format Long'}
-                                                              </button>
-                                                          ))}
-                                                      </div>
-
-                                                      <div className="divide-y divide-slate-800/80 bg-slate-950/60 rounded-xl border border-slate-800 px-4">
-                                                          <div className="py-3.5 flex items-start justify-between gap-4">
-                                                              <div>
-                                                                  <div className="text-xs font-semibold text-slate-200">1. Échauffement visuel</div>
-                                                                  <div className="text-xs text-slate-400 mt-0.5">Reconnaissance rapide autour de {Math.max(600, ratedState.elo - 220)} Elo · Hors classement</div>
-                                                              </div>
-                                                              <span className="text-xs font-mono text-slate-400 shrink-0">3 min</span>
-                                                          </div>
-                                                          <div className="py-3.5 flex items-start justify-between gap-4">
-                                                              <div>
-                                                                  <div className="text-xs font-semibold text-slate-200">2. Calcul profond</div>
-                                                                  <div className="text-xs text-slate-400 mt-0.5">Positions {ratedState.elo + 120} Elo · Palier {activeTier.label} ({activeTier.calcGuardSec}s min.) · Impact Elo</div>
-                                                              </div>
-                                                              <span className="text-xs font-mono text-slate-400 shrink-0">{routineConfig.duration === 45 ? '7' : '5'} prob.</span>
-                                                          </div>
-                                                          <div className="py-3.5 flex items-start justify-between gap-4">
-                                                              <div>
-                                                                  <div className="text-xs font-semibold text-slate-200">3. Gaffes & Finales techniques</div>
-                                                                  <div className="text-xs text-slate-400 mt-0.5">Vos erreurs Chess.com ({unmasteredCount} en file) et motifs faibles</div>
-                                                              </div>
-                                                              <span className="text-xs font-mono text-slate-400 shrink-0">{routineConfig.duration === 45 ? '5' : '4'} prob.</span>
-                                                          </div>
-                                                      </div>
-
-                                                      <button
-                                                          onClick={() => { setGameMode('routine'); startGuidedRoutine(); }}
-                                                          className="w-full py-3.5 bg-amber-500 hover:bg-amber-400 text-slate-950 rounded-xl font-bold text-sm transition flex items-center justify-center gap-2"
-                                                      >
-                                                          <IconPlay size={17} /> {doneToday ? "Lancer une séance supplémentaire" : "Démarrer la séance du jour"}
-                                                      </button>
-                                                  </>
                                               )}
+                                              {routineSession.phase >= 3 && (
+                                                  <div className="space-y-1.5">
+                                                      <div className="text-[11px] text-slate-500 font-medium">3. Faiblesses ciblées</div>
+                                                      {renderMiniSquares(routineSession.techResults)}
+                                                  </div>
+                                              )}
+                                              {routineSession.phase === 4 && (
+                                                  <div className="space-y-1.5">
+                                                      <div className="text-[11px] text-slate-500 font-medium">4. Finales techniques</div>
+                                                      {renderMiniSquares(routineSession.endgameResults)}
+                                                  </div>
+                                              )}
+
+                                              <div className="pt-1 flex flex-col sm:flex-row gap-2.5">
+                                                  <button
+                                                      onClick={() => { setGameMode('routine'); resumeGuidedRoutine(); }}
+                                                      className="flex-1 py-3 px-4 bg-amber-500 hover:bg-amber-400 text-slate-950 rounded-xl font-bold text-sm transition flex items-center justify-center gap-2"
+                                                  >
+                                                      <IconPlay size={16} /> Reprendre la séance
+                                                  </button>
+                                                  <button
+                                                      onClick={() => {
+                                                          if (pendingConfirm === 'reset_routine') {
+                                                              saveRoutineSession(null);
+                                                              setPendingConfirm(null);
+                                                          } else {
+                                                              setPendingConfirm('reset_routine');
+                                                          }
+                                                      }}
+                                                      className={`py-3 px-4 rounded-xl font-semibold text-xs border transition ${
+                                                          pendingConfirm === 'reset_routine'
+                                                              ? 'bg-rose-500/15 border-rose-500/50 text-rose-300'
+                                                              : 'bg-slate-900 hover:bg-slate-800 text-slate-400 hover:text-rose-300 border-slate-800'
+                                                      }`}
+                                                  >
+                                                      {pendingConfirm === 'reset_routine' ? 'Confirmer ?' : 'Réinitialiser'}
+                                                  </button>
+                                              </div>
                                           </div>
+                                      ) : (
+                                          <>
+                                              <div className="flex bg-slate-950 p-1 rounded-xl border border-slate-800">
+                                                  {[30, 45].map(min => (
+                                                      <button
+                                                          key={min}
+                                                          onClick={() => {
+                                                              const u = { ...routineConfig, duration: min };
+                                                              setRoutineConfig(u);
+                                                              localStorage.setItem('tactic_routine_meta', JSON.stringify(u));
+                                                          }}
+                                                          className={`flex-1 py-2 rounded-lg font-semibold text-xs transition ${
+                                                              routineConfig.duration === min ? 'bg-slate-800 text-slate-100 border border-slate-700' : 'text-slate-400 hover:text-slate-200'
+                                                          }`}
+                                                      >
+                                                          {min === 30 ? 'Format Court' : 'Format Long'}
+                                                      </button>
+                                                  ))}
+                                              </div>
+
+                                              <div className="divide-y divide-slate-800/80 bg-slate-950/60 rounded-xl border border-slate-800 px-4">
+                                                  <div className="py-3.5 flex items-start justify-between gap-4">
+                                                      <div>
+                                                          <div className="text-xs font-semibold text-slate-200">1. Échauffement visuel</div>
+                                                          <div className="text-xs text-slate-400 mt-0.5">Reconnaissance rapide autour de {Math.max(600, ratedState.elo - 220)} Elo · Hors classement</div>
+                                                      </div>
+                                                      <span className="text-xs font-mono text-slate-400 shrink-0">3 min</span>
+                                                  </div>
+                                                  <div className="py-3.5 flex items-start justify-between gap-4">
+                                                      <div>
+                                                          <div className="text-xs font-semibold text-slate-200">2. Calcul profond</div>
+                                                          <div className="text-xs text-slate-400 mt-0.5">Positions {ratedState.elo + 120} Elo · Palier {activeTier.label} ({activeTier.calcGuardSec}s min.) · Impact Elo</div>
+                                                      </div>
+                                                      <span className="text-xs font-mono text-slate-400 shrink-0">{routineConfig.duration === 45 ? '7' : '5'} prob.</span>
+                                                  </div>
+                                                  <div className="py-3.5 flex items-start justify-between gap-4">
+                                                      <div>
+                                                          <div className="text-xs font-semibold text-slate-200">3. Faiblesses ciblées</div>
+                                                          <div className="text-xs text-slate-400 mt-0.5">Vos motifs tactiques les plus faibles (~{ratedState.elo} Elo) · Impact Elo</div>
+                                                      </div>
+                                                      <span className="text-xs font-mono text-slate-400 shrink-0">{routineConfig.duration === 45 ? '5' : '3'} prob.</span>
+                                                  </div>
+                                                  <div className="py-3.5 flex items-start justify-between gap-4">
+                                                      <div>
+                                                          <div className="text-xs font-semibold text-slate-200">4. Finales techniques</div>
+                                                          <div className="text-xs text-slate-400 mt-0.5">Finales pratiques adaptées au palier {activeTier.label} · Impact Elo</div>
+                                                      </div>
+                                                      <span className="text-xs font-mono text-slate-400 shrink-0">{routineConfig.duration === 45 ? '5' : '3'} prob.</span>
+                                                  </div>
+                                              </div>
+
+                                              <button
+                                                  onClick={() => { setGameMode('routine'); startGuidedRoutine(); }}
+                                                  className="w-full py-3.5 bg-amber-500 hover:bg-amber-400 text-slate-950 rounded-xl font-bold text-sm transition flex items-center justify-center gap-2"
+                                              >
+                                                  <IconPlay size={17} /> {doneToday ? "Lancer une séance supplémentaire" : "Démarrer la séance du jour"}
+                                              </button>
+                                          </>
+                                      )}
+											</div>
                                       )}
 									  {activeModeCard === 'themes' && (
                                           <div className="space-y-5">
@@ -6266,7 +6594,7 @@
                                           }
 
                                           return (
-                                              <div className="bg-slate-900/80 border border-amber-500/40 rounded-2xl p-4 sm:p-5 flex flex-col md:flex-row md:items-center justify-between gap-4">
+                                              <div data-tour="stats-coach" className="bg-slate-900/80 border border-amber-500/40 rounded-2xl p-4 sm:p-5 flex flex-col md:flex-row md:items-center justify-between gap-4">
                                                   <div className="flex items-start gap-3 min-w-0">
                                                       <div className="w-9 h-9 rounded-xl bg-amber-500/15 border border-amber-500/30 flex items-center justify-center text-amber-400 shrink-0 mt-0.5">
                                                           <IconTarget size={18} />
@@ -6787,7 +7115,7 @@
                           {homeTab === 'profile' && (
                               <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start animate-view-fade">
                                   {/* Colonne gauche : Nom dans le classement + Objectif Elo */}
-                                  <div className="lg:col-span-6 bg-slate-900/80 border border-slate-800 rounded-2xl p-5 sm:p-6 space-y-5">
+                                  <div data-tour="profile-card" className="lg:col-span-6 bg-slate-900/80 border border-slate-800 rounded-2xl p-5 sm:p-6 space-y-5">
                                       <div>
                                           <span className="text-[11px] font-semibold uppercase tracking-wider text-amber-400">Paramètres joueur</span>
                                           <h2 className="text-xl font-bold text-slate-100 mt-0.5">Identité & Objectif</h2>
@@ -7142,6 +7470,8 @@
               if (gameMode === 'routine' && routineSession) {
                   const calcOk = (routineSession.calcResults || []).filter(r => r === 'solved').length;
                   const techOk = (routineSession.techResults || []).filter(r => r === 'solved').length;
+                  const endgameOk = (routineSession.endgameResults || []).filter(r => r === 'solved').length;
+                  const hasPhase4 = Array.isArray(routineSession.endgameResults) && routineSession.endgameResults.length > 0;
                   const eloDiff = ratedState.elo - (routineSession.eloStart || ratedState.elo);
 
                   return (
@@ -7149,7 +7479,7 @@
                           <div className="w-full max-w-md bg-slate-900/90 border border-slate-800 rounded-2xl p-6 space-y-5 shadow-2xl">
                               <div className="flex items-center justify-between">
                                   <div>
-                                      <span className="text-[11px] font-semibold uppercase tracking-wider text-amber-400">Bilan Global</span>
+                                      <span className="text-[11px] font-semibold uppercase tracking-wider text-amber-400">Bilan quotidien</span>
                                       <h1 className="text-2xl font-bold text-slate-100 mt-0.5">Séance terminée</h1>
                                   </div>
                                   <div className="inline-flex items-center gap-1.5 px-3 py-1 bg-slate-950 border border-slate-800 rounded-full text-xs font-mono text-amber-400">
@@ -7169,13 +7499,22 @@
                                       </div>
                                       {renderMiniSquares(routineSession.calcResults)}
                                   </div>
-                                  <div className="space-y-2">
+                                  <div className={`space-y-2 ${hasPhase4 ? 'border-b border-slate-800 pb-3' : ''}`}>
                                       <div className="flex justify-between items-center">
-                                          <span className="text-xs font-semibold text-slate-300">3. Ciblé & Finales</span>
+                                          <span className="text-xs font-semibold text-slate-300">3. Faiblesses ciblées</span>
                                           <span className="font-mono font-bold text-sm text-slate-100">{techOk} / {routineSession.techResults?.length}</span>
                                       </div>
                                       {renderMiniSquares(routineSession.techResults)}
                                   </div>
+                                  {hasPhase4 && (
+                                      <div className="space-y-2">
+                                          <div className="flex justify-between items-center">
+                                              <span className="text-xs font-semibold text-slate-300">4. Finales techniques</span>
+                                              <span className="font-mono font-bold text-sm text-slate-100">{endgameOk} / {routineSession.endgameResults?.length}</span>
+                                          </div>
+                                          {renderMiniSquares(routineSession.endgameResults)}
+                                      </div>
+                                  )}
                               </div>
 
                               <div className="bg-slate-950/70 p-4 rounded-xl border border-slate-800 flex items-center justify-between">
@@ -7500,7 +7839,18 @@
                               saveRoutineSession({ ...routineSession, currentIndex: nextIdx });
                           }
                       } else if (routineSession.phase === 3) {
-                          if (nextIdx >= (routineSession.phase3Puzzles?.length || 4)) {
+                          if (nextIdx >= (routineSession.phase3Puzzles?.length || 3)) {
+                              if (routineSession.phase4Puzzles?.length) {
+                                  saveRoutineSession({ ...routineSession, phase: 4, currentIndex: 0 });
+                              } else {
+                                  markRoutineStreakToday();
+                                  saveRoutineSession({ ...routineSession, status: 'completed', eloEnd: ratedState.elo });
+                              }
+                          } else {
+                              saveRoutineSession({ ...routineSession, currentIndex: nextIdx });
+                          }
+                      } else if (routineSession.phase === 4) {
+                          if (nextIdx >= (routineSession.phase4Puzzles?.length || 3)) {
                               markRoutineStreakToday();
                               saveRoutineSession({ ...routineSession, status: 'completed', eloEnd: ratedState.elo });
                           } else {
@@ -7563,12 +7913,16 @@
 
               let nextBtnText = "Problème suivant";
               if (gameMode === 'routine' && routineSession) {
-                  if (routineSession.phase === 2 && currentPuzzleIdx + 1 >= dailyPuzzles.length) {
-                      nextBtnText = "Passer à l'étape 3 : Ciblé & Finales";
-                  } else if (routineSession.phase === 3 && currentPuzzleIdx + 1 >= dailyPuzzles.length) {
-                      nextBtnText = "Terminer la séance";
-                  }
-              } else if (gameMode === 'themes' || gameMode === 'chesscom') {
+             if (routineSession.phase === 2 && currentPuzzleIdx + 1 >= dailyPuzzles.length) {
+                 nextBtnText = "Passer à l'étape 3 : Faiblesses";
+             } else if (routineSession.phase === 3 && currentPuzzleIdx + 1 >= dailyPuzzles.length) {
+                 nextBtnText = routineSession.phase4Puzzles?.length
+                     ? "Passer à l'étape 4 : Finales techniques"
+                     : "Terminer la séance";
+             } else if (routineSession.phase === 4 && currentPuzzleIdx + 1 >= dailyPuzzles.length) {
+                 nextBtnText = "Terminer la séance";
+             }
+         } else if (gameMode === 'themes' || gameMode === 'chesscom') {
                   nextBtnText = currentPuzzleIdx + 1 >= dailyPuzzles.length ? "Voir le bilan" : "Problème suivant";
               } else if (gameMode === 'woodpecker') {
                   nextBtnText = currentPuzzleIdx + 1 >= woodpeckerState?.totalPuzzles ? "Terminer le cycle" : "Problème suivant";
@@ -7620,9 +7974,12 @@
 
               let seriesStepLabel = '';
               if (gameMode === 'routine' && routineSession) {
-                  const tot = routineSession.phase === 2 ? routineSession.calcResults?.length : routineSession.techResults?.length;
-                  seriesStepLabel = `Étape ${routineSession.phase}/3 · ${currentPuzzleIdx + 1}/${tot || ''}`;
-              } else if (gameMode === 'daily') {
+             const totalPhases = routineSession.phase4Puzzles ? 4 : 3;
+             const tot = routineSession.phase === 2
+                 ? routineSession.calcResults?.length
+                 : (routineSession.phase === 3 ? routineSession.techResults?.length : routineSession.endgameResults?.length);
+             seriesStepLabel = `Étape ${routineSession.phase}/${totalPhases} · ${currentPuzzleIdx + 1}/${tot || ''}`;
+			  } else if (gameMode === 'daily') {
                   seriesStepLabel = `Classique · ${currentPuzzleIdx + 1}/5`;
               } else if (gameMode === 'themes' && themesSession) {
                   seriesStepLabel = `${themesSession.title} · ${currentPuzzleIdx + 1}/${themesSession.results?.length || 10}`;
@@ -7638,79 +7995,156 @@
                   ? getChessComBlunderDetails(currentPuzzle)
                   : null;
 
-              const progressWidget = showSolutionAboveBoard ? (
-                  <div className={`p-3 rounded-xl border space-y-2 animate-view-fade ${puzzleState === 'solved' ? 'bg-emerald-950/25 border-emerald-500/40' : 'bg-rose-950/25 border-rose-500/40'}`}>
-                      <div className="flex items-center justify-between gap-2 flex-wrap">
-                          <div className="flex items-center gap-2">
-                              <div className={`flex items-center gap-1.5 text-sm font-bold ${puzzleState === 'solved' ? 'text-emerald-400' : 'text-rose-400'}`}>
-                                  {puzzleState === 'solved' ? <IconCheck size={16} /> : <IconX size={16} />}
-                                  <span>{puzzleState === 'solved' ? 'Problème résolu' : 'Solution manquée'}</span>
+              const hideSolutionForStockfish = puzzleState === 'failed' && isAnalysisActive;
+              const progressWidget = hideSolutionForStockfish ? null : showSolutionAboveBoard ? (
+                  completedRef.id?.startsWith('cc_') ? (() => {
+                      const rawLines = (completedRef.explanation || '').split('\n');
+                      const headerParts = (rawLines[0] || '').split('|').map(s => s.trim());
+                      const ccGameMeta = (completedRef.gameHeader || headerParts[0] || '')
+                          .replace(/[\[\]]/g, '')
+                          .replace(/\bVs\b/g, 'vs')
+                          .trim();
+                      const ccDrop = headerParts[1] || '';
+
+                      let ccPlayedSan = completedRef.playedSan || '';
+                      if (!ccPlayedSan && rawLines[1]) {
+                          const mPlayed = rawLines[1].match(/Joué\s*:\s*([^\s—\-]+)/);
+                          if (mPlayed) ccPlayedSan = mPlayed[1].trim();
+                      }
+                      ccPlayedSan = toFrenchSAN(ccPlayedSan);
+
+                      let ccBestSan = solutionMovesText || '';
+                      if (!ccBestSan && rawLines[1]) {
+                          const mBest = rawLines[1].match(/Meilleur\s*:\s*([^\s(]+)/);
+                          if (mBest) ccBestSan = mBest[1].trim();
+                      }
+
+                      let ccFollowLine = '';
+                      if (rawLines[1]) {
+                          const mPv = rawLines[1].match(/\(([^)]+)\)\s*$/);
+                          if (mPv) {
+                              const toks = mPv[1].trim().split(/\s+/).filter(Boolean);
+                              if (toks.length > 1) {
+                                  ccFollowLine = toks.slice(1).join(' ');
+                                  const mNum = toks[0].match(/^(\d+)\.(?!\.)/);
+                                  if (mNum && !/^\d+\./.test(toks[1])) {
+                                      ccFollowLine = `${mNum[1]}...${ccFollowLine}`;
+                                  }
+                              }
+                          }
+                      }
+
+                      const compactStep = gameMode === 'chesscom' && chessComSession
+                          ? `${currentPuzzleIdx + 1}/${chessComSession.results?.length || 1}`
+                          : seriesStepLabel;
+
+                      return (
+                          <div className={`px-3 py-2.5 rounded-xl border space-y-1.5 animate-view-fade ${puzzleState === 'solved' ? 'bg-emerald-950/25 border-emerald-500/40' : 'bg-rose-950/25 border-rose-500/40'}`}>
+                              {/* Ligne 1 : Statut · Progression · Adversaire */}
+                              <div className="flex items-center justify-between gap-2 min-w-0">
+                                  <div className="flex items-center gap-1.5 min-w-0">
+                                      <div className={`flex items-center gap-1 text-xs sm:text-sm font-bold shrink-0 ${puzzleState === 'solved' ? 'text-emerald-400' : 'text-rose-400'}`}>
+                                          {puzzleState === 'solved' ? <IconCheck size={15} /> : <IconX size={15} />}
+                                          <span>{puzzleState === 'solved' ? 'Gaffe corrigée' : 'Solution manquée'}</span>
+                                      </div>
+                                      {compactStep && (
+                                          <span className="text-[11px] font-mono text-slate-400 px-1.5 py-0.5 rounded bg-slate-950/70 border border-slate-800 shrink-0">
+                                              {compactStep}
+                                          </span>
+                                      )}
+                                  </div>
+                                  {ccGameMeta && (
+                                      <span className="text-[11px] font-mono text-slate-400 truncate">
+                                          {ccGameMeta}
+                                      </span>
+                                  )}
                               </div>
-                              {seriesStepLabel && (
-                                  <span className="text-[11px] font-mono text-slate-400 px-2 py-0.5 rounded bg-slate-950/70 border border-slate-800">
-                                      {seriesStepLabel}
+
+                              {/* Ligne 2 : Coup joué -> Meilleur coup · perte évitée */}
+                              <div className="flex items-center justify-between gap-2 flex-wrap px-2.5 py-1.5 rounded-lg bg-slate-950/70 border border-slate-800">
+                                  <div className="flex items-center gap-1.5 font-mono text-xs sm:text-[13px] font-bold">
+                                      {ccPlayedSan && (
+                                          <>
+                                              <span className="text-rose-400">{ccPlayedSan} ✕</span>
+                                              <span className="text-slate-500 font-normal">→</span>
+                                          </>
+                                      )}
+                                      <span className="text-emerald-400">{ccBestSan} ✓</span>
+                                  </div>
+                                  {ccDrop && (
+                                      <span className="text-[11px] font-mono text-slate-400">
+                                          {puzzleState === 'solved' ? `${ccDrop} évités` : ccDrop}
+                                      </span>
+                                  )}
+                              </div>
+
+                              {/* Ligne 3 : Suite (masquée dès que Stockfish est activé) */}
+                              {!isAnalysisActive && ccFollowLine && (
+                                  <div className="font-mono text-[11px] text-slate-300 leading-snug break-words px-0.5">
+                                      <span className="text-amber-400 font-semibold mr-1">Suite :</span>
+                                      {ccFollowLine}
+                                  </div>
+                              )}
+                          </div>
+                      );
+                  })() : (
+                      <div className={`p-3 rounded-xl border space-y-2 animate-view-fade ${puzzleState === 'solved' ? 'bg-emerald-950/25 border-emerald-500/40' : 'bg-rose-950/25 border-rose-500/40'}`}>
+                          <div className="flex items-center justify-between gap-2 flex-wrap">
+                              <div className="flex items-center gap-2">
+                                  <div className={`flex items-center gap-1.5 text-sm font-bold ${puzzleState === 'solved' ? 'text-emerald-400' : 'text-rose-400'}`}>
+                                      {puzzleState === 'solved' ? <IconCheck size={16} /> : <IconX size={16} />}
+                                      <span>{puzzleState === 'solved' ? 'Problème résolu' : 'Solution manquée'}</span>
+                                  </div>
+                                  {seriesStepLabel && (
+                                      <span className="text-[11px] font-mono text-slate-400 px-2 py-0.5 rounded bg-slate-950/70 border border-slate-800">
+                                          {seriesStepLabel}
+                                      </span>
+                                  )}
+                              </div>
+                              {ratedState.lastDelta !== null && shouldUpdateElo() && (
+                                  <span className={`text-xs font-mono font-bold px-2 py-0.5 rounded bg-slate-950/80 border border-slate-800 ${ratedState.lastDelta >= 0 ? 'text-emerald-400' : 'text-rose-400'}`}>
+                                      Elo {ratedState.elo} ({ratedState.lastDelta >= 0 ? `+${ratedState.lastDelta}` : ratedState.lastDelta})
                                   </span>
                               )}
                           </div>
-                          {ratedState.lastDelta !== null && shouldUpdateElo() && (
-                              <span className={`text-xs font-mono font-bold px-2 py-0.5 rounded bg-slate-950/80 border border-slate-800 ${ratedState.lastDelta >= 0 ? 'text-emerald-400' : 'text-rose-400'}`}>
-                                  Elo {ratedState.elo} ({ratedState.lastDelta >= 0 ? `+${ratedState.lastDelta}` : ratedState.lastDelta})
-                              </span>
+
+                          {solutionMovesText && (
+                              <div className="px-2.5 py-1.5 rounded-lg bg-slate-950/70 border border-slate-800 font-mono text-xs sm:text-[13px] font-semibold text-slate-100 leading-relaxed break-words">
+                                  <span className="text-amber-400 mr-1.5">Solution :</span>
+                                  {solutionMovesText}
+                              </div>
+                          )}
+
+                          {explLines[1] ? (
+                              <div className="text-xs text-slate-300 space-y-0.5">
+                                  <div className="font-mono text-slate-400 text-[11px]">{explLines[0]}</div>
+                                  <div className="text-slate-200 leading-snug">{explLines[1]}</div>
+                              </div>
+                          ) : (
+                              explLines[0] && <div className="font-mono text-slate-400 text-[11px]">{explLines[0]}</div>
+                          )}
+
+                          {puzzleThemes.length > 0 && (
+                              <div className="flex flex-wrap gap-1.5 pt-0.5">
+                                  {puzzleThemes.map(t => (
+                                      <span key={t} className="px-2 py-0.5 bg-slate-950/80 border border-slate-800 rounded-md text-[11px] font-medium text-slate-300">
+                                          {THEME_LABELS[t].label}
+                                      </span>
+                                  ))}
+                              </div>
                           )}
                       </div>
-					  
-					  {ccBlunderInfo && (
-                          <div className="bg-rose-950/25 border border-rose-500/35 rounded-xl px-3 py-2 flex items-center justify-between gap-2 flex-wrap">
-                              <span className="text-[11px] font-mono text-slate-400 truncate">
-                                  {ccBlunderInfo.gameContext}
-                              </span>
-                              {ccBlunderInfo.playedSan ? (
-                                  <span className="text-xs font-semibold text-rose-400">
-                                      Joué en partie : <strong className="font-mono px-1.5 py-0.5 rounded bg-slate-950/80 border border-rose-500/40 text-rose-300">{ccBlunderInfo.playedSan} ✕</strong> — Trouvez mieux !
-                                  </span>
-                              ) : (
-                                  <span className="text-xs font-semibold text-rose-400">
-                                      Erreur de partie — Trouvez un meilleur coup !
-                                  </span>
-                              )}
-                          </div>
-                      )}
-
-                      {solutionMovesText && (
-                          <div className="px-2.5 py-1.5 rounded-lg bg-slate-950/70 border border-slate-800 font-mono text-xs sm:text-[13px] font-semibold text-slate-100 leading-relaxed break-words">
-                              <span className="text-amber-400 mr-1.5">Solution :</span>
-                              {solutionMovesText}
-                          </div>
-                      )}
-
-                      {explLines[1] ? (
-                          <div className="text-xs text-slate-300 space-y-0.5">
-                              <div className="font-mono text-slate-400 text-[11px]">{explLines[0]}</div>
-                              <div className="text-slate-200 leading-snug">{explLines[1]}</div>
-                          </div>
-                      ) : (
-                          explLines[0] && <div className="font-mono text-slate-400 text-[11px]">{explLines[0]}</div>
-                      )}
-
-                      {puzzleThemes.length > 0 && (
-                          <div className="flex flex-wrap gap-1.5 pt-0.5">
-                              {puzzleThemes.map(t => (
-                                  <span key={t} className="px-2 py-0.5 bg-slate-950/80 border border-slate-800 rounded-md text-[11px] font-medium text-slate-300">
-                                      {THEME_LABELS[t].label}
-                                  </span>
-                              ))}
-                          </div>
-                      )}
-                  </div>
+                  )
               ) : (
                   <>
                       {gameMode === 'routine' && routineSession && (
                           <div className="bg-slate-900/90 p-2.5 sm:p-3 rounded-xl border border-slate-800 space-y-2">
-                              <div className="grid grid-cols-3 gap-1 text-[11px] font-semibold text-center">
+                              <div className="grid grid-cols-4 gap-1 text-[10px] sm:text-[11px] font-semibold text-center">
                                   {[
                                       { p: 1, label: '1. Échauff.' },
                                       { p: 2, label: '2. Calcul' },
-                                      { p: 3, label: '3. Finales' }
+                                      { p: 3, label: '3. Faibl.' },
+                                      { p: 4, label: '4. Finales' }
                                   ].map(({ p, label }) => (
                                       <div key={p} className={`py-1 px-1 rounded-lg truncate border ${
                                           routineSession.phase === p
@@ -7783,12 +8217,20 @@
                               {routineSession.phase === 3 && (
                                   <div className="space-y-1.5">
                                       <div className="flex justify-between items-center text-xs">
-                                          <span className="font-semibold text-slate-200">Ciblé & Finales ({currentPuzzleIdx + 1}/{routineSession.techResults?.length})</span>
-                                          <span className="text-[11px] text-amber-400 font-medium">
-                                              {currentPuzzle.id?.startsWith('cc_') ? 'Votre gaffe' : 'Finale / Thème'}
-                                          </span>
+                                          <span className="font-semibold text-slate-200">Faiblesses ciblées ({currentPuzzleIdx + 1}/{routineSession.techResults?.length})</span>
+                                          <span className="text-[11px] text-slate-400 font-mono">Classé</span>
                                       </div>
                                       {renderDynamicSquares(routineSession.techResults || [])}
+                                  </div>
+                              )}
+
+                              {routineSession.phase === 4 && (
+                                  <div className="space-y-1.5">
+                                      <div className="flex justify-between items-center text-xs">
+                                          <span className="font-semibold text-slate-200">Finales techniques ({currentPuzzleIdx + 1}/{routineSession.endgameResults?.length})</span>
+                                          <span className="text-[11px] text-slate-400 font-mono">Classé</span>
+                                      </div>
+                                      {renderDynamicSquares(routineSession.endgameResults || [])}
                                   </div>
                               )}
                           </div>
@@ -7930,7 +8372,7 @@
 
                               <span className="text-xs font-mono text-slate-400">
                                   {currentPuzzle.id?.startsWith('cc_')
-                                      ? 'Partie Chess.com'
+                                      ? (puzzleState === 'playing' ? 'Partie Chess.com' : '')
                                       : (puzzleState === 'playing' ? 'Elo masqué' : `~${completedRef.elo} Elo`)}
                               </span>
                           </div>
@@ -8139,12 +8581,14 @@
                               </div>
                           </div>
 
-                          <div className="hidden lg:block">
-                              {progressWidget}
-                          </div>
+                          {progressWidget && (
+                              <div className="hidden lg:block">
+                                  {progressWidget}
+                              </div>
+                          )}
 
                           {((puzzleState !== 'playing' && !(gameMode === 'routine' && routineSession?.phase === 1) && !(gameMode === 'rush' && rushState.mistakes < 3)) || isPracticeMode) && (
-                              <div className="bg-slate-900/90 rounded-xl border border-slate-800 p-2.5">
+                              <div className={`bg-slate-900/90 rounded-xl border p-2.5 ${hideSolutionForStockfish ? 'border-rose-500/40' : 'border-slate-800'}`}>
                                   {!isAnalysisActive ? (
                                       <button onClick={toggleStockfishAnalysis} className="w-full py-1.5 text-xs font-semibold text-slate-300 hover:text-amber-400 flex items-center justify-center gap-2 transition">
                                           <IconCpu size={15} />
@@ -8155,13 +8599,29 @@
                                       <div className="flex items-start justify-between gap-2 px-1 animate-view-fade">
                                           <div className="min-w-0 flex-1 space-y-0.5">
                                               <div className="flex items-center flex-wrap gap-1.5">
-                                                  <span className="text-[10px] uppercase tracking-wider font-semibold text-amber-400">Stockfish 10</span>
-                                                  <span className="font-mono font-bold text-xs px-1.5 py-0.5 rounded bg-slate-950 border border-slate-800 text-slate-100">
-                                                      {analysis.eval || '...'}
-                                                  </span>
+                                                  {(() => {
+                                                      const evalStr = (analysis.eval || '').trim();
+                                                      const isPos = evalStr.startsWith('+');
+                                                      const isNeg = evalStr.startsWith('-');
+                                                      const evalCls = isPos
+                                                          ? 'bg-[#ffffff] text-[#0f172a] border-[#94a3b8] shadow-sm'
+                                                          : (isNeg
+                                                              ? 'bg-[#0f172a] text-[#ffffff] border-[#475569] shadow-sm'
+                                                              : 'bg-slate-950 text-slate-300 border-slate-700');
+                                                      return (
+                                                          <span className={`font-mono font-bold text-xs px-2 py-0.5 rounded border ${evalCls}`}>
+                                                              {evalStr || '...'}
+                                                          </span>
+                                                      );
+                                                  })()}
                                                   {analysis.bestSan && (
                                                       <span className="font-mono font-bold text-xs px-2 py-0.5 rounded bg-emerald-500/15 border border-emerald-500/35 text-emerald-400">
                                                           Meilleur : {analysis.bestSan}
+                                                      </span>
+                                                  )}
+												  {hideSolutionForStockfish && ratedState.lastDelta !== null && shouldUpdateElo() && (
+                                                      <span className="font-mono font-bold text-xs px-1.5 py-0.5 rounded bg-slate-950/80 border border-rose-500/35 text-rose-400">
+                                                          {ratedState.lastDelta >= 0 ? `+${ratedState.lastDelta}` : ratedState.lastDelta} Elo
                                                       </span>
                                                   )}
                                               </div>
@@ -8241,7 +8701,8 @@
             <div className="min-h-screen bg-slate-950 w-full [overflow-x:clip]">
                 {renderSettingsModal()}
                 {renderOnboardingModal()}
-				{renderMilestoneModal()}
+                {renderMilestoneModal()}
+                {renderGuidedTourOverlay()}
                 <div className="flex-1 min-w-0 relative w-full">
                     {ghostPiece && (
                         <img
