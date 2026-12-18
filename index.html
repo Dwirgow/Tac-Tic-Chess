@@ -3948,8 +3948,45 @@
           const closeGuidedTour = () => {
               setTourStep(null);
               setTourRect(null);
+              setHomeTab('today');
               localStorage.setItem('tactic_tour_done', 'true');
+              setTimeout(() => window.scrollTo({ top: 0, behavior: 'smooth' }), 40);
           };
+
+          // Bloque totalement le scroll (souris, clavier et tactile mobile) pendant la visite guidée
+          useEffect(() => {
+              if (tourStep === null) return;
+
+              const prevHtmlOverflow = document.documentElement.style.overflow;
+              const prevBodyOverflow = document.body.style.overflow;
+              const prevBodyTouchAction = document.body.style.touchAction;
+
+              document.documentElement.style.overflow = 'hidden';
+              document.body.style.overflow = 'hidden';
+              document.body.style.touchAction = 'none';
+
+              const preventScroll = (e) => {
+                  e.preventDefault();
+              };
+              const preventScrollKeys = (e) => {
+                  if ([' ', 'PageUp', 'PageDown', 'Home', 'End', 'ArrowUp', 'ArrowDown'].includes(e.key)) {
+                      e.preventDefault();
+                  }
+              };
+
+              window.addEventListener('wheel', preventScroll, { passive: false });
+              window.addEventListener('touchmove', preventScroll, { passive: false });
+              window.addEventListener('keydown', preventScrollKeys);
+
+              return () => {
+                  document.documentElement.style.overflow = prevHtmlOverflow;
+                  document.body.style.overflow = prevBodyOverflow;
+                  document.body.style.touchAction = prevBodyTouchAction;
+                  window.removeEventListener('wheel', preventScroll);
+                  window.removeEventListener('touchmove', preventScroll);
+                  window.removeEventListener('keydown', preventScrollKeys);
+              };
+          }, [tourStep !== null]);
 
           // Déclenchement automatique unique après la fenêtre "Bonjour et bienvenue"
           useEffect(() => {
@@ -3963,7 +4000,7 @@
               }
           }, [showOnboarding, view]);
 
-          // Changement d'onglet automatique, défilement, clavier et mesure du cadre Projecteur
+          // Changement d'onglet automatique, centrage de la cible, clavier et mesure du cadre Projecteur
           useEffect(() => {
               if (tourStep === null) return;
               const step = GUIDED_TOUR_STEPS[tourStep];
@@ -3980,19 +4017,27 @@
                       return;
                   }
                   if (doScroll) {
+                      document.documentElement.style.overflow = '';
+                      document.body.style.overflow = '';
                       if (step.id === 'header') {
-                          window.scrollTo({ top: 0, behavior: 'smooth' });
+                          window.scrollTo(0, 0);
                       } else {
-                          el.scrollIntoView({ behavior: 'smooth', block: 'center' });
+                          const rect = el.getBoundingClientRect();
+                          const topOffset = rect.height < window.innerHeight - 120
+                              ? (window.innerHeight - rect.height) / 2
+                              : 88;
+                          const targetY = Math.max(0, window.scrollY + rect.top - topOffset);
+                          window.scrollTo(0, targetY);
                       }
+                      document.documentElement.style.overflow = 'hidden';
+                      document.body.style.overflow = 'hidden';
                   }
                   const r = el.getBoundingClientRect();
                   setTourRect({ top: r.top, left: r.left, width: r.width, height: r.height });
               };
 
               const t1 = setTimeout(() => measureTarget(true), 80);
-              const t2 = setTimeout(() => measureTarget(false), 320);
-              const t3 = setTimeout(() => measureTarget(false), 580);
+              const t2 = setTimeout(() => measureTarget(false), 260);
 
               const onViewportChange = () => measureTarget(false);
               const onTourKey = (e) => {
@@ -4006,15 +4051,12 @@
               };
 
               window.addEventListener('resize', onViewportChange);
-              window.addEventListener('scroll', onViewportChange, true);
               window.addEventListener('keydown', onTourKey);
 
               return () => {
                   clearTimeout(t1);
                   clearTimeout(t2);
-                  clearTimeout(t3);
                   window.removeEventListener('resize', onViewportChange);
-                  window.removeEventListener('scroll', onViewportChange, true);
                   window.removeEventListener('keydown', onTourKey);
               };
           }, [tourStep, homeTab, view]);
@@ -4062,7 +4104,7 @@
               }
 
               return (
-                  <div className="fixed inset-0 z-[270] pointer-events-auto">
+                  <div className="fixed inset-0 z-[270] pointer-events-auto touch-none overscroll-none">
                       {/* Voile sombre flouté autour de la zone éclairée (4 volets pour ne pas flouter la cible) */}
                       {hasTarget ? (
                           <>
