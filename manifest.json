@@ -1,7 +1,7 @@
 {
   "id": "./",
   "name": "Tac-Tic Chess",
-  "short_name": "Tac-Tic",
+  "short_name": "Tac-Tic Chess",
   "description": "Entraînement tactique aux échecs adaptatif avec routine guidée, analyse Stockfish et correction de gaffes Chess.com.",
   "lang": "fr",
   "dir": "ltr",
