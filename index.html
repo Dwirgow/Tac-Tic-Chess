@@ -831,9 +831,19 @@
             }
         };
 
+        // Arrondit systématiquement l'objectif Elo à un multiple rond de 50 (ex: 2000, 2050, 2100)
+        const roundTargetElo = (val, floorElo = 500) => {
+            const baseFloor = Math.max(500, parseInt(floorElo, 10) || 500);
+            const roundedFloor = Math.min(3200, Math.ceil(baseFloor / 50) * 50);
+            const num = parseInt(val, 10);
+            if (isNaN(num)) return roundedFloor;
+            const snapped = Math.round(num / 50) * 50;
+            return Math.min(3200, Math.max(roundedFloor, snapped));
+        };
+
         const computeDefaultTargetElo = (elo) => {
             const base = Math.max(400, parseInt(elo, 10) || 1900);
-            return Math.min(3000, Math.max(600, Math.ceil((base + 80) / 100) * 100));
+            return Math.min(3000, Math.max(600, Math.ceil((base + 50) / 50) * 50));
         };
 
         const getPedagogicalTier = (elo, override = 'auto') => {
@@ -1181,15 +1191,18 @@
           const [onboardingError, setOnboardingError] = useState('');
           const [onboardingLoading, setOnboardingLoading] = useState(false);
 		  
-		  // Objectif Elo personnalisable & Palier pédagogique 100 % automatique
-          const minTargetElo = Math.min(3200, Math.max(500, ratedState.elo || 500));
+		  // Objectif Elo personnalisable (toujours un multiple rond de 50) & Palier pédagogique automatique
+          const minTargetElo = Math.min(3200, Math.max(500, Math.ceil(((ratedState.elo || 500) + 1) / 50) * 50));
 
           const [targetElo, setTargetElo] = useState(() => {
               const saved = parseInt(localStorage.getItem('tactic_target_elo'), 10);
               const startElo = ratedState?.elo || 1900;
-              return !isNaN(saved) && saved >= startElo && saved <= 3200
-                  ? saved
+              const startFloor = Math.min(3200, Math.max(500, Math.ceil((startElo + 1) / 50) * 50));
+              const initial = !isNaN(saved) && saved >= startElo && saved <= 3200
+                  ? roundTargetElo(saved, startFloor)
                   : computeDefaultTargetElo(startElo);
+              localStorage.setItem('tactic_target_elo', String(initial));
+              return initial;
           });
           const [targetEloInput, setTargetEloInput] = useState(() => String(targetElo));
           const [onboardingTargetElo, setOnboardingTargetElo] = useState('');
@@ -1202,20 +1215,38 @@
                   setTargetEloInput(String(targetElo));
                   return;
               }
-              const clamped = Math.min(3200, Math.max(floorElo, num));
+              const clamped = roundTargetElo(num, floorElo);
               setTargetElo(clamped);
               setTargetEloInput(String(clamped));
               localStorage.setItem('tactic_target_elo', String(clamped));
           };
 
-          // Indice progressif (1 seul bouton : Indice -> Voir la solution)
+          // Indice progressif + suivi série sans indice + temps actif sur l'échiquier + accordéon stats
           const [hintSquare, setHintSquare] = useState(null);
           const [hintUsed, setHintUsed] = useState(false);
+          const puzzleHadHintRef = useRef(false);
+          const activeBoardSecBufferRef = useRef(0);
+          const [expandedStatsMode, setExpandedStatsMode] = useState(null);
 
           useEffect(() => {
               setHintUsed(false);
               setHintSquare(null);
+              puzzleHadHintRef.current = false;
           }, [currentPuzzleIdx, dailyPuzzles, woodpeckerPuzzles, gameMode, view]);
+
+          // Sauvegarde les secondes passées sur l'échiquier même si on met en pause ou qu'un Rush se termine
+          useEffect(() => {
+              if (view !== 'playing' && activeBoardSecBufferRef.current > 0) {
+                  const buffered = activeBoardSecBufferRef.current;
+                  activeBoardSecBufferRef.current = 0;
+                  setGlobalStats(prev => {
+                      const baseBoard = prev.boardTimeSec ?? ((prev.okTimeSum || 0) + (prev.koTimeSum || 0));
+                      const next = { ...prev, boardTimeSec: baseBoard + buffered };
+                      localStorage.setItem('tactic_global_stats', JSON.stringify(next));
+                      return next;
+                  });
+              }
+          }, [view]);
 
           useEffect(() => {
               if (puzzleState === 'playing' && maxHistoryIndex <= 1) {
@@ -1235,6 +1266,7 @@
               if (nextUci && nextUci.length >= 4) {
                   setHintSquare(nextUci.substring(0, 2));
                   setHintUsed(true);
+                  puzzleHadHintRef.current = true;
               }
           };
 
@@ -1278,21 +1310,34 @@
           );
 
           useEffect(() => {
-              const onBeforeInstall = (e) => {
-                  e.preventDefault();
-                  setDeferredPwaPrompt(e);
-              };
-              const onAppInstalled = () => {
-                  setIsPwaInstalled(true);
-                  setDeferredPwaPrompt(null);
-              };
-              window.addEventListener('beforeinstallprompt', onBeforeInstall);
-              window.addEventListener('appinstalled', onAppInstalled);
-              return () => {
-                  window.removeEventListener('beforeinstallprompt', onBeforeInstall);
-                  window.removeEventListener('appinstalled', onAppInstalled);
-              };
-          }, []);
+              const prevElo = prevEloForMilestoneRef.current;
+              const currElo = ratedState.elo;
+              prevEloForMilestoneRef.current = currElo;
+
+              const crossedBySolving = prevElo < targetElo && currElo >= targetElo && ratedState.lastDelta !== null && ratedState.lastDelta > 0;
+
+              if (crossedBySolving) {
+                  const reachedGoal = targetElo;
+                  const nextGoal = roundTargetElo(Math.max(currElo + 50, computeDefaultTargetElo(currElo)), currElo + 1);
+                  setTargetElo(nextGoal);
+                  setTargetEloInput(String(nextGoal));
+                  localStorage.setItem('tactic_target_elo', String(nextGoal));
+                  setMilestoneNextInput(String(nextGoal));
+                  setMilestoneModal({
+                      reachedGoal,
+                      newElo: currElo,
+                      delta: ratedState.lastDelta,
+                      suggestedGoal: nextGoal
+                  });
+              } else if (targetElo < minTargetElo || targetElo % 50 !== 0) {
+                  const nextGoal = targetElo < minTargetElo
+                      ? computeDefaultTargetElo(currElo)
+                      : roundTargetElo(targetElo, minTargetElo);
+                  setTargetElo(nextGoal);
+                  setTargetEloInput(String(nextGoal));
+                  localStorage.setItem('tactic_target_elo', String(nextGoal));
+              }
+          }, [ratedState.elo, ratedState.lastDelta, minTargetElo, targetElo]);
 
           const handleInstallPwa = async () => {
               if (!deferredPwaPrompt) return;
@@ -1406,6 +1451,13 @@
               lastOutcomeGuardRef.current = { key: guardKey, ts: nowTs };
 
               const elapsed = Math.min(600, Math.max(1, currentPuzzleTimeRef.current || 1));
+              const bufferedBoardSec = activeBoardSecBufferRef.current;
+              activeBoardSecBufferRef.current = 0;
+              const addedBoardSec = bufferedBoardSec > 0 ? bufferedBoardSec : elapsed;
+
+              const usedHint = Boolean(puzzleHadHintRef.current);
+              const isCleanSolve = Boolean(isSolved && !usedHint);
+
               const userElo = ratedState.elo || 1500;
               const puzElo = parseInt(puzzle.elo, 10) || userElo;
               const bucket = puzElo < userElo - 150 ? 'comfort' : (puzElo > userElo + 150 ? 'challenge' : 'level');
@@ -1420,6 +1472,14 @@
                   const bCur = prevDiff[bucket] || { ok: 0, total: 0 };
                   const prevByMode = prev.byMode || {};
                   const mCur = prevByMode[mKey] || { ok: 0, ko: 0, total: 0 };
+
+                  const prevBoardSec = prev.boardTimeSec ?? ((prev.okTimeSum || 0) + (prev.koTimeSum || 0));
+                  const prevRecent = Array.isArray(prev.recentOutcomes) ? prev.recentOutcomes : [];
+                  const nextRecent = [...prevRecent, Boolean(isSolved)].slice(-20);
+
+                  const nextCleanStreak = isCleanSolve ? ((prev.currentCleanStreak || 0) + 1) : 0;
+                  const nextBestCleanStreak = Math.max(prev.bestCleanStreak || 0, nextCleanStreak);
+
                   const next = {
                       ...prev,
                       total: (prev.total || 0) + 1,
@@ -1429,6 +1489,11 @@
                       okTimeCount: (prev.okTimeCount || 0) + (isSolved ? 1 : 0),
                       koTimeSum: (prev.koTimeSum || 0) + (isSolved ? 0 : elapsed),
                       koTimeCount: (prev.koTimeCount || 0) + (isSolved ? 0 : 1),
+                      boardTimeSec: prevBoardSec + addedBoardSec,
+                      recentOutcomes: nextRecent,
+                      currentCleanStreak: nextCleanStreak,
+                      bestCleanStreak: nextBestCleanStreak,
+                      cleanOk: (prev.cleanOk || 0) + (isCleanSolve ? 1 : 0),
                       bestEloSolved: isSolved && puzzle.elo && !puzzle.id?.startsWith('cc_')
                           ? Math.max(prev.bestEloSolved || 0, parseInt(puzzle.elo, 10) || 0)
                           : (prev.bestEloSolved || 0),
@@ -1462,6 +1527,57 @@
                       }
                   });
                   localStorage.setItem('tactic_theme_stats', JSON.stringify(next));
+                  return next;
+              });
+          };
+
+          // Enregistre les sessions terminées et les records propres à chaque mode
+          const recordModeSessionComplete = (modeKey, extra = {}) => {
+              setGlobalStats(prev => {
+                  const prevKeys = Array.isArray(prev.lastSessionKeys) ? prev.lastSessionKeys : [];
+                  if (extra.dedupeKey && prevKeys.includes(extra.dedupeKey)) return prev;
+
+                  const prevMeta = prev.modeMeta || {};
+                  const cur = prevMeta[modeKey] || {};
+                  let updated = { ...cur };
+
+                  if (modeKey === 'routine') {
+                      if (extra.warmupOnly) {
+                          updated.bestWarmup = Math.max(cur.bestWarmup || 0, extra.warmupScore || 0);
+                      } else {
+                          updated.sessions = (cur.sessions || 0) + 1;
+                          updated.netElo = (cur.netElo || 0) + (extra.eloDelta || 0);
+                          updated.bestWarmup = Math.max(cur.bestWarmup || 0, extra.warmupScore || 0);
+                      }
+                  } else if (modeKey === 'themes') {
+                      updated.sessions = (cur.sessions || 0) + 1;
+                      if (extra.perfect) updated.perfectSessions = (cur.perfectSessions || 0) + 1;
+                  } else if (modeKey === 'chesscom') {
+                      updated.sessions = (cur.sessions || 0) + 1;
+                  } else if (modeKey === 'woodpecker') {
+                      updated.sessions = (cur.sessions || 0) + 1;
+                      updated.maxCycle = Math.max(cur.maxCycle || 0, extra.cycle || 1);
+                      if (typeof extra.timeTaken === 'number' && extra.timeTaken > 0) {
+                          updated.bestCycleTime = cur.bestCycleTime ? Math.min(cur.bestCycleTime, extra.timeTaken) : extra.timeTaken;
+                      }
+                  } else if (modeKey === 'rush') {
+                      const sc = extra.score || 0;
+                      updated.sessions = (cur.sessions || 0) + 1;
+                      updated.bestScore = Math.max(cur.bestScore || 0, sc);
+                      updated.scoreSum = (cur.scoreSum || 0) + sc;
+                  } else if (modeKey === 'survival') {
+                      const sc = extra.score || 0;
+                      updated.sessions = (cur.sessions || 0) + 1;
+                      updated.bestScore = Math.max(cur.bestScore || 0, sc);
+                      updated.scoreSum = (cur.scoreSum || 0) + sc;
+                  }
+
+                  const next = {
+                      ...prev,
+                      lastSessionKeys: extra.dedupeKey ? [...prevKeys.slice(-40), extra.dedupeKey] : prevKeys,
+                      modeMeta: { ...prevMeta, [modeKey]: updated }
+                  };
+                  localStorage.setItem('tactic_global_stats', JSON.stringify(next));
                   return next;
               });
           };
@@ -1719,6 +1835,7 @@
               setCalcGuardBypass(false);
 
               if (nextPhase === 2) {
+			  recordModeSessionComplete('routine', { warmupOnly: true, warmupScore: currentSess.warmupScore || 0 });
                   const updated = { ...currentSess, phase: 2, currentIndex: 0, warmupRemaining: 0 };
                   saveRoutineSession(updated);
                   setDailyPuzzles(updated.phase2Puzzles);
@@ -1732,6 +1849,11 @@
                   initPuzzle(0, updated.phase3Puzzles);
               } else {
                   markRoutineStreakToday();
+				  recordModeSessionComplete('routine', {
+					eloDelta: ratedState.elo - (currentSess.eloStart || ratedState.elo),
+					warmupScore: currentSess.warmupScore || 0,
+						dedupeKey: `routine_${currentSess.eloStart}_${currentSess.phase2Puzzles?.[0]?.id || ''}`
+				  });
                   const completedSess = { ...currentSess, status: 'completed', eloEnd: ratedState.elo };
                   saveRoutineSession(completedSess);
                   setIsAnalysisActive(false);
@@ -2547,7 +2669,11 @@
                           }
                           return prev - 1;
                       });
-                      setCurrentPuzzleTime(prev => prev + 1);
+                      setCurrentPuzzleTime(prev => {
+                          if (document.hidden) return prev;
+                          if (prev < 600) activeBoardSecBufferRef.current += 1;
+                          return prev + 1;
+                      });
                   }, 1000);
               }
               return () => clearInterval(interval);
@@ -2645,6 +2771,7 @@
                   return newHistory;
               });
               if (status === 'completed') {
+				  recordModeSessionComplete('survival', { score, dedupeKey: `surv_${selectedDate}` });
                   pushSurvivalScoreToFirebase(score);
               }
           };
@@ -2816,6 +2943,7 @@
           };
 
           const finishRush = (finalScore) => {
+			  recordModeSessionComplete('rush', { score: finalScore });
               setIsAnalysisActive(false);
               if (engineWorker) engineWorker.postMessage('stop');
               setIsPaused(true);
@@ -3553,6 +3681,8 @@
                     saveThemesSession({ ...themesSession, currentIndex: nextIdx });
                     initPuzzle(nextIdx, dailyPuzzles);
                 } else {
+					const thOk = (themesSession.results || []).filter(r => r === 'solved').length;
+					recordModeSessionComplete('themes', { perfect: thOk >= (themesSession.puzzles?.length || 10) });
                     saveThemesSession({ ...themesSession, status: 'completed' });
                     setIsAnalysisActive(false);
                     if (engineWorker) engineWorker.postMessage('stop');
@@ -3564,6 +3694,7 @@
 
             if (gameMode === 'chesscom' && chessComSession) {
                 if (nextIdx < dailyPuzzles.length) {
+					recordModeSessionComplete('chesscom');
                     saveChessComSession({ ...chessComSession, currentIndex: nextIdx });
                     initPuzzle(nextIdx, dailyPuzzles);
                 } else {
@@ -3594,6 +3725,7 @@
                      newState.history = [...filteredHistory, { cycle: woodpeckerState.currentCycle, accuracy, avgTime, timeout: false, totalTime: newState.timeTaken }];
                      setWoodpeckerState(newState);
                      localStorage.setItem('chessWoodpecker_state', JSON.stringify(newState));
+					 recordModeSessionComplete('woodpecker', { cycle: woodpeckerState.currentCycle, timeTaken: newState.timeTaken });
                      finishWoodpecker();
                 } else {
                      setWoodpeckerState(newState);
@@ -3951,7 +4083,7 @@
 		  
 		  const renderMilestoneModal = () => {
               if (!milestoneModal) return null;
-              const floorGoal = Math.min(3200, Math.max(minTargetElo, milestoneModal.newElo + 25));
+              const floorGoal = roundTargetElo(milestoneModal.newElo + 25, minTargetElo);
               const currentDraft = parseInt(milestoneNextInput, 10) || milestoneModal.suggestedGoal;
 
               const adjustDraft = (delta) => {
@@ -4658,7 +4790,7 @@
                       key: 'routine',
                       title: `Objectif ${targetElo} elo`,
 					  ranked: true,
-                      desc: 'Parcours guidé en 3 étapes : échauffement, calcul pur et finales',
+                      desc: 'Parcours guidé en 3 étapes',
                       Icon: IconTarget,
                       badge: hasActiveRoutine ? `Étape ${routineSession.phase}/3` : (doneToday ? 'Terminé' : null)
                   },
@@ -4832,7 +4964,7 @@
                                           <div className="bg-slate-950/80 p-4 sm:p-5 rounded-xl border border-slate-800 space-y-4">
                                               <div className="flex justify-between items-center">
                                                   <span className="text-xs font-semibold text-amber-400">
-                                                      Séance en cours ({routineSession.duration} min)
+                                                      Séance en cours ({routineSession.duration === 45 ? 'Format Long' : 'Format Court'})
                                                   </span>
                                                   <span className="text-xs font-mono text-slate-400">
                                                       {routineSession.phase === 1 && `Étape 1/3 · ${formatTime(routineSession.warmupRemaining || 180)}`}
@@ -4901,7 +5033,7 @@
                                                               routineConfig.duration === min ? 'bg-slate-800 text-slate-100 border border-slate-700' : 'text-slate-400 hover:text-slate-200'
                                                           }`}
                                                       >
-                                                          Format {min} minutes
+                                                          {min === 30 ? 'Format Court' : 'Format Long'}
                                                       </button>
                                                   ))}
                                               </div>
@@ -5258,7 +5390,7 @@
                                                   <div className="bg-slate-950/80 p-4 sm:p-5 rounded-xl border border-slate-800 space-y-4">
                                                       <div className="flex justify-between items-center">
                                                           <span className="text-xs font-semibold text-amber-400">
-                                                              Séance en cours ({routineSession.duration} min)
+                                                              Séance en cours ({routineSession.duration === 45 ? 'Format Long' : 'Format Court'})
                                                           </span>
                                                           <span className="text-xs font-mono text-slate-400">
                                                               {routineSession.phase === 1 && `Étape 1/3 · ${formatTime(routineSession.warmupRemaining || 180)}`}
@@ -5327,7 +5459,7 @@
                                                                       routineConfig.duration === min ? 'bg-slate-800 text-slate-100 border border-slate-700' : 'text-slate-400 hover:text-slate-200'
                                                                   }`}
                                                               >
-                                                                  Format {min} minutes
+                                                                  {min === 30 ? 'Format Court' : 'Format Long'}
                                                               </button>
                                                           ))}
                                                       </div>
@@ -5765,11 +5897,33 @@
 
                           {/* ==================== ONGLET 3 : STATISTIQUES ==================== */}
                           {homeTab === 'stats' && (() => {
+                              const formatBoardDuration = (totalSecs) => {
+                                  const s = Math.max(0, Math.round(totalSecs || 0));
+                                  if (s < 60) return `${s}s`;
+                                  const mins = Math.floor(s / 60);
+                                  const remS = s % 60;
+                                  if (mins < 60) return remS > 0 ? `${mins}m ${String(remS).padStart(2, '0')}s` : `${mins}m`;
+                                  const hrs = Math.floor(mins / 60);
+                                  const remM = mins % 60;
+                                  return `${hrs}h ${String(remM).padStart(2, '0')}m`;
+                              };
+
                               // 1. Statistiques globales tous modes confondus
                               const gTotal = globalStats.total || 0;
                               const gOk = globalStats.ok || 0;
                               const gKo = globalStats.ko || 0;
                               const gRate = gTotal > 0 ? Math.round((gOk / gTotal) * 100) : 0;
+
+                              const totalBoardSec = globalStats.boardTimeSec ?? ((globalStats.okTimeSum || 0) + (globalStats.koTimeSum || 0));
+                              const cleanStreak = globalStats.currentCleanStreak || 0;
+                              const bestCleanStreak = globalStats.bestCleanStreak || 0;
+                              const cleanOkCount = globalStats.cleanOk || 0;
+
+                              const recentList = Array.isArray(globalStats.recentOutcomes) ? globalStats.recentOutcomes.slice(-20) : [];
+                              const recentCount = recentList.length;
+                              const recentOkCount = recentList.filter(Boolean).length;
+                              const recentRate = recentCount > 0 ? Math.round((recentOkCount / recentCount) * 100) : null;
+                              const recentDelta = recentRate !== null ? (recentRate - gRate) : 0;
 
                               const avgOkSec = globalStats.okTimeCount > 0 ? Math.round(globalStats.okTimeSum / globalStats.okTimeCount) : null;
                               const avgKoSec = globalStats.koTimeCount > 0 ? Math.round(globalStats.koTimeSum / globalStats.koTimeCount) : null;
@@ -5795,12 +5949,13 @@
                               const ccMastered = chessComPuzzles.filter(p => p.mastered).length;
                               const ccRate = ccTotal > 0 ? Math.round((ccMastered / ccTotal) * 100) : 0;
 
-                              // 2. Statistiques du mode Classique 5 minutes (dédoublonnées par date du problème)
+                              // 2. Agrégation dédoublonnée du mode Classique 5 minutes
                               let classicTotal = 0;
                               let classicOk = 0;
                               let classicKo = 0;
                               let classicSessions = 0;
                               let classicPerfect = 0;
+                              let classicBestPerfectSec = null;
                               let okTimeSum = 0;
                               let okTimeCount = 0;
 
@@ -5810,7 +5965,6 @@
                                   const datePart = entry.puzzleDate || hKey.split('_')[0];
                                   if (!datePart) return;
                                   const prev = uniqueClassicByDate.get(datePart);
-                                  // Priorise la clé _perso ou l'entrée la plus récente pour éviter tout doublon de date
                                   if (!prev || hKey.endsWith('_perso') || (entry.timestamp || 0) > (prev.entry.timestamp || 0)) {
                                       uniqueClassicByDate.set(datePart, { hKey, entry });
                                   }
@@ -5820,7 +5974,6 @@
                               uniqueClassicByDate.forEach(({ hKey, entry }, datePart) => {
                                   const arr = entry.officialTimes || entry.times || [];
                                   if (!Array.isArray(arr) || arr.length === 0) return;
-                                  // Ignore 'NA_0' (problèmes non atteints si le chrono de 5 min a expiré avant)
                                   const played = arr.filter(t => t !== null && t !== undefined && t !== '' && t !== 'NA_0');
                                   if (played.length === 0) return;
 
@@ -5841,338 +5994,711 @@
                                   const allSlotsFilled = arr.length === 5 && arr.every(t => t !== null && t !== undefined && t !== '');
                                   if (allSlotsFilled) {
                                       classicSessions += 1;
-                                      if (okItems.length === 5) classicPerfect += 1;
+                                      if (okItems.length === 5) {
+                                          classicPerfect += 1;
+                                          if (arr.every(t => typeof t === 'number')) {
+                                              const sum5 = arr.reduce((acc, v) => acc + v, 0);
+                                              classicBestPerfectSec = classicBestPerfectSec === null ? sum5 : Math.min(classicBestPerfectSec, sum5);
+                                          }
+                                      }
                                   }
 
+                                  const fmtDate = typeof formatProblemDateLabel === 'function' ? formatProblemDateLabel(datePart) : datePart;
                                   recentClassicDays.push({
                                       key: hKey,
                                       date: datePart,
-                                      dateLabel: formatProblemDateLabel(datePart),
+                                      dateLabel: fmtDate,
                                       times: arr.slice(0, 5),
                                       okCount: okItems.length,
                                       playedCount: allSlotsFilled ? 5 : played.length
                                   });
                               });
 
-                              // Tri strict par date du jour du problème (et non par date de résolution)
                               recentClassicDays.sort((a, b) => b.date.localeCompare(a.date));
-                              const classicSuccessRate = classicTotal > 0 ? Math.round((classicOk / classicTotal) * 100) : 0;
                               const classicAvgSec = okTimeCount > 0 ? Math.round(okTimeSum / okTimeCount) : null;
 
-                              return (
-                                  <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start animate-view-fade">
-                                      {/* Colonne gauche : Progression Elo + Graphique Radar Lichess */}
-                                      <div className="lg:col-span-6 space-y-6">
-                                          <div className="bg-slate-900/80 border border-slate-800 rounded-2xl p-5 sm:p-6 space-y-4">
-                                              <div>
-                                                  <span className="text-[11px] font-semibold uppercase tracking-wider text-amber-400">Progression</span>
-                                                  <h2 className="text-xl font-bold text-slate-100 mt-0.5">Trajectoire Elo Tactique</h2>
-                                              </div>
+                              // 3. Construction des données pour les 7 modes (Option A : Accordéon)
+                              const byMode = globalStats.byMode || {};
+                              const modeMeta = globalStats.modeMeta || {};
 
-                                              <div className="grid grid-cols-3 gap-2.5">
-                                                  <div className="bg-slate-950/70 p-3 rounded-xl border border-slate-800">
-                                                      <span className="text-[10px] uppercase text-slate-500 font-semibold block">Actuel</span>
-                                                      <span className="text-xl font-mono font-bold text-amber-400">{ratedState.elo}</span>
+                              const getModeCounts = (key, fallbackTotal = 0, fallbackOk = 0, fallbackKo = 0) => {
+                                  const bm = byMode[key];
+                                  if (bm && (bm.total || 0) >= fallbackTotal) {
+                                      const tot = bm.total || 0;
+                                      const ok = bm.ok || 0;
+                                      const ko = bm.ko || 0;
+                                      return { total: tot, ok, ko, rate: tot > 0 ? Math.round((ok / tot) * 100) : 0 };
+                                  }
+                                  return {
+                                      total: fallbackTotal,
+                                      ok: fallbackOk,
+                                      ko: fallbackKo,
+                                      rate: fallbackTotal > 0 ? Math.round((fallbackOk / fallbackTotal) * 100) : 0
+                                  };
+                              };
+
+                              // Routine
+                              const routineCounts = getModeCounts('routine');
+                              const routineMeta = modeMeta.routine || {};
+                              const routineSessions = routineMeta.sessions || 0;
+                              const routineNetElo = routineMeta.netElo || 0;
+                              const routineBestWarmup = Math.max(routineMeta.bestWarmup || 0, routineSession?.warmupScore || 0);
+
+                              // Classique 5 min
+                              const dailyCounts = getModeCounts('daily', classicTotal, classicOk, classicKo);
+
+                              // Faiblesses
+                              const themesCounts = getModeCounts('themes');
+                              const themesMeta = modeMeta.themes || {};
+                              const themeCandidates = Object.entries(themeStats || {})
+                                  .filter(([k, v]) => THEME_LABELS[k] && v.total >= 2)
+                                  .sort((a, b) => ((b[1].solved / b[1].total) - (a[1].solved / a[1].total)) || (b[1].total - a[1].total));
+                              const fallbackThemeCandidates = themeCandidates.length > 0
+                                  ? themeCandidates
+                                  : Object.entries(themeStats || {})
+                                      .filter(([k, v]) => THEME_LABELS[k] && v.total >= 1)
+                                      .sort((a, b) => (b[1].solved / b[1].total) - (a[1].solved / a[1].total));
+                              const bestThemeEntry = fallbackThemeCandidates[0] || null;
+                              const bestThemeStr = bestThemeEntry
+                                  ? `${THEME_LABELS[bestThemeEntry[0]].label} (${Math.round((bestThemeEntry[1].solved / bestThemeEntry[1].total) * 100)}%)`
+                                  : '--';
+
+                              // Gaffes Chess.com
+                              const ccCounts = getModeCounts('chesscom');
+                              const ccMeta = modeMeta.chesscom || {};
+
+                              // Méthode Pic Vert
+                              const wpCounts = getModeCounts('woodpecker');
+                              const wpMeta = modeMeta.woodpecker || {};
+                              const wpHistValid = (woodpeckerState?.history || []).filter(h => !h.timeout);
+                              const wpSessions = Math.max(wpMeta.sessions || 0, wpHistValid.length);
+                              const wpMaxCycleFromHist = wpHistValid.reduce((mx, h) => Math.max(mx, h.cycle || 0), 0);
+                              const wpMaxCycle = Math.max(wpMeta.maxCycle || 0, wpMaxCycleFromHist);
+                              const wpBestFromHist = wpHistValid.reduce((mn, h) => (typeof h.totalTime === 'number' && h.totalTime > 0 ? (mn === null ? h.totalTime : Math.min(mn, h.totalTime)) : mn), null);
+                              const wpBestTime = wpMeta.bestCycleTime && wpBestFromHist
+                                  ? Math.min(wpMeta.bestCycleTime, wpBestFromHist)
+                                  : (wpMeta.bestCycleTime || wpBestFromHist || null);
+
+                              // Puzzle Rush
+                              const rushCounts = getModeCounts('rush');
+                              const rushMeta = modeMeta.rush || {};
+                              const rushSessions = rushMeta.sessions || 0;
+                              const rushBest = rushMeta.bestScore || 0;
+                              const rushAvg = rushSessions > 0 ? ((rushMeta.scoreSum || 0) / rushSessions).toFixed(1) : null;
+
+                              // Mode Survie
+                              const survEntries = Object.values(survivalHistory || {});
+                              const survCompletedEntries = survEntries.filter(e => e && e.status === 'completed');
+                              const survFallbackOk = survEntries.reduce((acc, e) => acc + (e?.score || 0), 0);
+                              const survFallbackKo = survCompletedEntries.length;
+                              const survCounts = getModeCounts('survival', survFallbackOk + survFallbackKo, survFallbackOk, survFallbackKo);
+                              const survMeta = modeMeta.survival || {};
+                              const survSessions = Math.max(survMeta.sessions || 0, survCompletedEntries.length);
+                              const survBestFromHist = survEntries.reduce((mx, e) => Math.max(mx, e?.score || 0), 0);
+                              const survBest = Math.max(survMeta.bestScore || 0, survBestFromHist);
+                              const survAvg = (survMeta.sessions || 0) > 0
+                                  ? ((survMeta.scoreSum || 0) / survMeta.sessions).toFixed(1)
+                                  : (survCompletedEntries.length > 0
+                                      ? (survCompletedEntries.reduce((acc, e) => acc + (e.score || 0), 0) / survCompletedEntries.length).toFixed(1)
+                                      : null);
+
+                              const MODES_STATS_LIST = [
+                                  {
+                                      key: 'routine',
+                                      title: `Objectif ${targetElo} elo`,
+                                      ranked: true,
+                                      Icon: IconTarget,
+                                      ...routineCounts,
+                                      sessions: routineSessions,
+                                      sessionLabel: 'Séances',
+                                      sessionUnit: routineSessions > 1 ? 'séances' : 'séance',
+                                      spec1Label: 'Bilan Elo routines',
+                                      spec1Value: routineSessions > 0 || routineNetElo !== 0 ? `${routineNetElo >= 0 ? `+${routineNetElo}` : routineNetElo} Elo` : '--',
+                                      spec2Label: 'Record Échauffement',
+                                      spec2Value: routineBestWarmup > 0 ? `${routineBestWarmup} résolus` : '--'
+                                  },
+                                  {
+                                      key: 'daily',
+                                      title: 'Classique 5 minutes',
+                                      ranked: true,
+                                      Icon: IconCalendar,
+                                      ...dailyCounts,
+                                      sessions: classicSessions,
+                                      sessionLabel: 'Sessions',
+                                      sessionUnit: classicSessions > 1 ? 'sessions' : 'session',
+                                      spec1Label: 'Sans-faute (5/5)',
+                                      spec1Value: `${classicPerfect}`,
+                                      spec2Label: classicBestPerfectSec !== null ? 'Meilleur chrono (5/5)' : 'Temps moy. sur OK',
+                                      spec2Value: classicBestPerfectSec !== null ? formatTime(classicBestPerfectSec) : (classicAvgSec !== null ? formatTime(classicAvgSec) : '--')
+                                  },
+                                  {
+                                      key: 'themes',
+                                      title: 'Faiblesses',
+                                      ranked: true,
+                                      Icon: IconLayers,
+                                      ...themesCounts,
+                                      sessions: themesMeta.sessions || 0,
+                                      sessionLabel: 'Séries (10)',
+                                      sessionUnit: (themesMeta.sessions || 0) > 1 ? 'séries' : 'série',
+                                      spec1Label: 'Séries sans-faute (10/10)',
+                                      spec1Value: `${themesMeta.perfectSessions || 0}`,
+                                      spec2Label: 'Meilleur motif',
+                                      spec2Value: bestThemeStr
+                                  },
+                                  {
+                                      key: 'chesscom',
+                                      title: 'Gaffes Chess.com',
+                                      ranked: false,
+                                      Icon: IconShield,
+                                      ...ccCounts,
+                                      sessions: ccMeta.sessions || 0,
+                                      sessionLabel: 'Sessions',
+                                      sessionUnit: (ccMeta.sessions || 0) > 1 ? 'sessions' : 'session',
+                                      spec1Label: 'Gaffes maîtrisées',
+                                      spec1Value: ccTotal > 0 ? `${ccMastered} / ${ccTotal} (${ccRate}%)` : '0 / 0',
+                                      spec2Label: 'Parties analysées',
+                                      spec2Value: `${scannedGameKeys.length}`
+                                  },
+                                  {
+                                      key: 'woodpecker',
+                                      title: 'Méthode Pic Vert',
+                                      ranked: false,
+                                      Icon: IconBird,
+                                      ...wpCounts,
+                                      sessions: wpSessions,
+                                      sessionLabel: 'Cycles',
+                                      sessionUnit: wpSessions > 1 ? 'cycles' : 'cycle',
+                                      spec1Label: 'Cycle max validé',
+                                      spec1Value: wpMaxCycle > 0 ? `Cycle ${wpMaxCycle} / 7` : '--',
+                                      spec2Label: 'Meilleur chrono cycle',
+                                      spec2Value: wpBestTime !== null ? formatTime(wpBestTime) : '--'
+                                  },
+                                  {
+                                      key: 'rush',
+                                      title: 'Puzzle Rush',
+                                      ranked: false,
+                                      Icon: IconClock,
+                                      ...rushCounts,
+                                      sessions: rushSessions,
+                                      sessionLabel: 'Rushs',
+                                      sessionUnit: rushSessions > 1 ? 'rushs' : 'rush',
+                                      spec1Label: 'Record en 3 min',
+                                      spec1Value: rushBest > 0 || rushSessions > 0 ? `${rushBest} résolus` : '--',
+                                      spec2Label: 'Score moyen',
+                                      spec2Value: rushAvg !== null ? `${rushAvg} / rush` : '--'
+                                  },
+                                  {
+                                      key: 'survival',
+                                      title: 'Mode Survie',
+                                      ranked: false,
+                                      Icon: IconFlame,
+                                      ...survCounts,
+                                      sessions: survSessions,
+                                      sessionLabel: 'Tentatives',
+                                      sessionUnit: survSessions > 1 ? 'tentatives' : 'tentative',
+                                      spec1Label: 'Plus loin atteint',
+                                      spec1Value: survBest > 0 || survSessions > 0 ? `${survBest} d'affilée` : '--',
+                                      spec2Label: 'Palier moyen',
+                                      spec2Value: survAvg !== null ? `${survAvg} résolus` : '--'
+                                  }
+                              ];
+
+                              return (
+                                  <div className="space-y-6 animate-view-fade">
+                                      {/* 1. EN PREMIER : Conseil du coach automatisé */}
+                                      {(() => {
+                                          const unmasteredCC = ccTotal - ccMastered;
+                                          const comfortData = globalStats.diff?.comfort || { ok: 0, total: 0 };
+                                          const comfortPct = comfortData.total > 0 ? Math.round((comfortData.ok / comfortData.total) * 100) : 100;
+                                          const challengeData = globalStats.diff?.challenge || { ok: 0, total: 0 };
+                                          const challengePct = challengeData.total > 0 ? Math.round((challengeData.ok / challengeData.total) * 100) : 100;
+
+                                          const weakCandidates = Object.entries(themeStats)
+                                              .filter(([k, v]) => THEME_LABELS[k] && v.total >= 3)
+                                              .sort((a, b) => (a[1].solved / a[1].total) - (b[1].solved / b[1].total));
+                                          const topWeak = weakCandidates[0];
+                                          const topWeakPct = topWeak ? Math.round((topWeak[1].solved / topWeak[1].total) * 100) : 100;
+
+                                          let coachBadge = "Analyse du profil";
+                                          let coachTitle = "Calibrage en cours";
+                                          let coachText = `Complétez encore quelques exercices pour débloquer un diagnostic sur mesure vers votre objectif ${targetElo} Elo.`;
+                                          let coachBtnLabel = "Lancer la Routine du jour";
+                                          let coachAction = () => { setGameMode('routine'); startGuidedRoutine(); };
+
+                                          if (unmasteredCC >= 3) {
+                                              coachBadge = "Priorité n°1 · Vos parties";
+                                              coachTitle = `${unmasteredCC} gaffes personnelles à corriger`;
+                                              coachText = "Éliminer les erreurs commises dans vos propres parties Chess.com est le chemin le plus direct pour gagner des points Elo durables.";
+                                              coachBtnLabel = `Corriger mes gaffes (${unmasteredCC})`;
+                                              coachAction = () => { setGameMode('chesscom'); startChessComSession(true); };
+                                          } else if (globalStats.okTimeCount >= 4 && globalStats.koTimeCount >= 4 && avgOkSec !== null && avgKoSec !== null && avgKoSec < avgOkSec * 0.75) {
+                                              coachBadge = "Gestion du temps";
+                                              coachTitle = "Attention aux coups impulsifs";
+                                              coachText = `Vous jouez vos erreurs en ${formatTime(avgKoSec)} en moyenne contre ${formatTime(avgOkSec)} sur vos réussites. Vérifiez toujours la réponse forcée adverse avant de valider.`;
+                                              coachBtnLabel = "Travailler le calcul profond";
+                                              coachAction = () => { setGameMode('routine'); startGuidedRoutine(); };
+                                          } else if (comfortData.total >= 5 && comfortPct < 80) {
+                                              coachBadge = "Régularité tactique";
+                                              coachTitle = `Sécuriser les problèmes simples (${comfortPct}%)`;
+                                              coachText = "Vous laissez échapper des tactiques nettement sous votre Elo (< Elo - 150). Viser 85%+ sur cette tranche stabilisera immédiatement votre classement.";
+                                              coachBtnLabel = "Consolider mes points faibles";
+                                              coachAction = () => { setSelectedThemeKey('weak'); setGameMode('themes'); startThemeSession('weak'); };
+                                          } else if (topWeak && topWeakPct < 60) {
+                                              const wKey = topWeak[0];
+                                              const wLabel = THEME_LABELS[wKey].label;
+                                              coachBadge = "Point faible détecté";
+                                              coachTitle = `Renforcer le motif « ${wLabel} » (${topWeakPct}%)`;
+                                              coachText = `Avec ${topWeak[1].solved}/${topWeak[1].total} réussis, ce thème tire votre radar vers le bas. Une série ciblée de 10 positions va automatiser le schéma.`;
+                                              coachBtnLabel = `S'entraîner sur : ${wLabel}`;
+                                              coachAction = () => { setSelectedThemeKey(wKey); setGameMode('themes'); startThemeSession(wKey); };
+                                          } else if (challengeData.total >= 5 && challengePct < 40) {
+                                              coachBadge = `Cap ${targetElo} Elo`;
+                                              coachTitle = `Franchir le plafond Défi (${challengePct}%)`;
+                                              coachText = `Vos bases sont solides, mais les positions à +150 Elo résistent encore. Entraînez-vous sans chrono sur le Pack Palier ${targetElo}.`;
+                                              coachBtnLabel = `Lancer le Pack Palier ${targetElo}`;
+                                              coachAction = () => { setSelectedThemeKey('palier2000'); setGameMode('themes'); startThemeSession('palier2000'); };
+                                          } else if (gTotal >= 10) {
+                                              coachBadge = "Dynamique positive";
+                                              coachTitle = `En route vers ${targetElo} Elo`;
+                                              coachText = `Votre équilibre vitesse / précision (${gRate}% de réussite globale) est sain. Poursuivez avec le Pack Palier ${targetElo} pour accélérer votre progression.`;
+                                              coachBtnLabel = `Lancer le Pack Palier ${targetElo}`;
+                                              coachAction = () => { setSelectedThemeKey('palier2000'); setGameMode('themes'); startThemeSession('palier2000'); };
+                                          }
+
+                                          return (
+                                              <div className="bg-slate-900/80 border border-amber-500/40 rounded-2xl p-4 sm:p-5 flex flex-col md:flex-row md:items-center justify-between gap-4">
+                                                  <div className="flex items-start gap-3 min-w-0">
+                                                      <div className="w-9 h-9 rounded-xl bg-amber-500/15 border border-amber-500/30 flex items-center justify-center text-amber-400 shrink-0 mt-0.5">
+                                                          <IconTarget size={18} />
+                                                      </div>
+                                                      <div className="min-w-0 space-y-1">
+                                                          <span className="text-[11px] font-semibold uppercase tracking-wider text-amber-400 block">
+                                                              Conseil du coach · {coachBadge}
+                                                          </span>
+                                                          <h3 className="text-base sm:text-lg font-bold text-slate-100">
+                                                              {coachTitle}
+                                                          </h3>
+                                                          <p className="text-xs text-slate-300 leading-relaxed">
+                                                              {coachText}
+                                                          </p>
+                                                      </div>
                                                   </div>
-                                                  <div className="bg-slate-950/70 p-3 rounded-xl border border-slate-800">
-                                                      <span className="text-[10px] uppercase text-slate-500 font-semibold block">Record</span>
-                                                      <span className="text-xl font-mono font-bold text-slate-100">{ratedState.peakElo}</span>
-                                                  </div>
-                                                  <div className="bg-slate-950/70 p-3 rounded-xl border border-slate-800">
-                                                      <span className="text-[10px] uppercase text-slate-500 font-semibold block">Précision</span>
-                                                      <span className="text-xl font-mono font-bold text-emerald-400">
-                                                          {ratedState.played ? Math.round((ratedState.solved / ratedState.played) * 100) : 0}%
+                                                  <button
+                                                      type="button"
+                                                      onClick={coachAction}
+                                                      className="w-full md:w-auto py-2.5 px-4 bg-amber-500 hover:bg-amber-400 text-slate-950 rounded-xl font-bold text-xs sm:text-sm transition flex items-center justify-center gap-2 shrink-0"
+                                                  >
+                                                      <IconPlay size={15} />
+                                                      <span>{coachBtnLabel}</span>
+                                                  </button>
+                                              </div>
+                                          );
+                                      })()}
+
+                                      <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
+                                          {/* Colonne gauche : Encart Progression compact (sans courbe) + Radar Lichess */}
+                                          <div className="lg:col-span-6 space-y-6">
+                                              <div className="bg-slate-900/80 border border-slate-800 rounded-2xl p-4 sm:p-5 space-y-3">
+                                                  <div className="flex items-center justify-between gap-2">
+                                                      <div>
+                                                          <span className="text-[11px] font-semibold uppercase tracking-wider text-amber-400 block">Progression</span>
+                                                          <h2 className="text-lg font-bold text-slate-100">Elo Tactique</h2>
+                                                      </div>
+                                                      <span className="text-xs font-mono text-slate-400">
+                                                          {ratedState.elo >= targetElo
+                                                              ? 'Objectif atteint'
+                                                              : `-${targetElo - ratedState.elo} pts avant objectif`}
                                                       </span>
                                                   </div>
-                                              </div>
 
-                                              <div className="bg-slate-950/60 p-3.5 rounded-xl border border-slate-800">
-                                                  <EloSparkline compact={false} />
-                                                  <div className="flex justify-between text-[11px] text-slate-500 font-mono mt-1">
-                                                      <span>{ratedState.played || 0} problèmes classés</span>
-                                                      <span>Objectif {targetElo}</span>
+                                                  <div className="grid grid-cols-3 gap-2 text-center">
+                                                      <div className="bg-slate-950/70 py-2.5 px-2 rounded-xl border border-slate-800">
+                                                          <span className="text-[10px] uppercase text-slate-500 font-semibold block">Actuel</span>
+                                                          <span className="text-lg sm:text-xl font-mono font-bold text-amber-400">{ratedState.elo}</span>
+                                                      </div>
+                                                      <div className="bg-slate-950/70 py-2.5 px-2 rounded-xl border border-slate-800">
+                                                          <span className="text-[10px] uppercase text-slate-500 font-semibold block">Record</span>
+                                                          <span className="text-lg sm:text-xl font-mono font-bold text-slate-100">{ratedState.peakElo}</span>
+                                                      </div>
+                                                      <div className="bg-slate-950/70 py-2.5 px-2 rounded-xl border border-emerald-500/30">
+                                                          <span className="text-[10px] uppercase text-emerald-400 font-semibold block">Objectif</span>
+                                                          <span className="text-lg sm:text-xl font-mono font-bold text-emerald-400">{targetElo}</span>
+                                                      </div>
                                                   </div>
                                               </div>
+
+                                              <ThemeRadarChart />
                                           </div>
 
-                                          <ThemeRadarChart />
-                                      </div>
+                                          {/* Colonne droite : Bilan Général (accordéon) + Bilan par Mode */}
+                                          <div className="lg:col-span-6 space-y-6">
 
-                                      {/* Colonne droite : Bilan Global (tous modes) + Mode Défi 5 minutes */}
-                                      <div className="lg:col-span-6 space-y-6">
-										  {/* Conseil du coach automatisé */}
+                                          {/* Carte 1 : Bilan Général en mode accordéon (Tous modes confondus) */}
                                           {(() => {
-                                              const unmasteredCC = ccTotal - ccMastered;
-                                              const comfortData = globalStats.diff?.comfort || { ok: 0, total: 0 };
-                                              const comfortPct = comfortData.total > 0 ? Math.round((comfortData.ok / comfortData.total) * 100) : 100;
-                                              const challengeData = globalStats.diff?.challenge || { ok: 0, total: 0 };
-                                              const challengePct = challengeData.total > 0 ? Math.round((challengeData.ok / challengeData.total) * 100) : 100;
-
-                                              const weakCandidates = Object.entries(themeStats)
-                                                  .filter(([k, v]) => THEME_LABELS[k] && v.total >= 3)
-                                                  .sort((a, b) => (a[1].solved / a[1].total) - (b[1].solved / b[1].total));
-                                              const topWeak = weakCandidates[0];
-                                              const topWeakPct = topWeak ? Math.round((topWeak[1].solved / topWeak[1].total) * 100) : 100;
-
-                                              let coachBadge = "Analyse du profil";
-                                              let coachTitle = "Calibrage en cours";
-                                              let coachText = `Complétez encore quelques exercices pour débloquer un diagnostic sur mesure vers votre objectif ${targetElo} Elo.`;
-                                              let coachBtnLabel = "Lancer la Routine du jour";
-                                              let coachAction = () => { setGameMode('routine'); startGuidedRoutine(); };
-
-                                              if (unmasteredCC >= 3) {
-                                                  coachBadge = "Priorité n°1 · Vos parties";
-                                                  coachTitle = `${unmasteredCC} gaffes personnelles à corriger`;
-                                                  coachText = "Éliminer les erreurs commises dans vos propres parties Chess.com est le chemin le plus direct pour gagner des points Elo durables.";
-                                                  coachBtnLabel = `Corriger mes gaffes (${unmasteredCC})`;
-                                                  coachAction = () => { setGameMode('chesscom'); startChessComSession(true); };
-                                              } else if (globalStats.okTimeCount >= 4 && globalStats.koTimeCount >= 4 && avgOkSec !== null && avgKoSec !== null && avgKoSec < avgOkSec * 0.75) {
-                                                  coachBadge = "Gestion du temps";
-                                                  coachTitle = "Attention aux coups impulsifs";
-                                                  coachText = `Vous jouez vos erreurs en ${formatTime(avgKoSec)} en moyenne contre ${formatTime(avgOkSec)} sur vos réussites. Vérifiez toujours la réponse forcée adverse avant de valider.`;
-                                                  coachBtnLabel = "Travailler le calcul profond";
-                                                  coachAction = () => { setGameMode('routine'); startGuidedRoutine(); };
-                                              } else if (comfortData.total >= 5 && comfortPct < 80) {
-                                                  coachBadge = "Régularité tactique";
-                                                  coachTitle = `Sécuriser les problèmes simples (${comfortPct}%)`;
-                                                  coachText = "Vous laissez échapper des tactiques nettement sous votre Elo (< Elo - 150). Viser 85%+ sur cette tranche stabilisera immédiatement votre classement.";
-                                                  coachBtnLabel = "Consolider mes points faibles";
-                                                  coachAction = () => { setSelectedThemeKey('weak'); setGameMode('themes'); startThemeSession('weak'); };
-                                              } else if (topWeak && topWeakPct < 60) {
-                                                  const wKey = topWeak[0];
-                                                  const wLabel = THEME_LABELS[wKey].label;
-                                                  coachBadge = "Point faible détecté";
-                                                  coachTitle = `Renforcer le motif « ${wLabel} » (${topWeakPct}%)`;
-                                                  coachText = `Avec ${topWeak[1].solved}/${topWeak[1].total} réussis, ce thème tire votre radar vers le bas. Une série ciblée de 10 positions va automatiser le schéma.`;
-                                                  coachBtnLabel = `S'entraîner sur : ${wLabel}`;
-                                                  coachAction = () => { setSelectedThemeKey(wKey); setGameMode('themes'); startThemeSession(wKey); };
-                                              } else if (challengeData.total >= 5 && challengePct < 40) {
-                                                  coachBadge = `Cap ${targetElo} Elo`;
-                                                  coachTitle = `Franchir le plafond Défi (${challengePct}%)`;
-                                                  coachText = `Vos bases sont solides, mais les positions à +150 Elo résistent encore. Entraînez-vous sans chrono sur le Pack Palier ${targetElo}.`;
-                                                  coachBtnLabel = `Lancer le Pack Palier ${targetElo}`;
-                                                  coachAction = () => { setSelectedThemeKey('palier2000'); setGameMode('themes'); startThemeSession('palier2000'); };
-                                              } else if (gTotal >= 10) {
-                                                  coachBadge = "Dynamique positive";
-                                                  coachTitle = `En route vers ${targetElo} Elo`;
-                                                  coachText = `Votre équilibre vitesse / précision (${gRate}% de réussite globale) est sain. Poursuivez avec le Pack Palier ${targetElo} pour accélérer votre progression.`;
-                                                  coachBtnLabel = `Lancer le Pack Palier ${targetElo}`;
-                                                  coachAction = () => { setSelectedThemeKey('palier2000'); setGameMode('themes'); startThemeSession('palier2000'); };
+                                              const isGeneralOpen = expandedStatsMode === 'general';
+                                              const sBoard = Math.max(0, Math.round(totalBoardSec || 0));
+                                              let boardCompact = `${sBoard}s`;
+                                              if (sBoard >= 360000) {
+                                                  boardCompact = `${Math.floor(sBoard / 3600)}h`;
+                                              } else if (sBoard >= 3600) {
+                                                  const h = Math.floor(sBoard / 3600);
+                                                  const m = Math.floor((sBoard % 3600) / 60);
+                                                  boardCompact = `${h}h${String(m).padStart(2, '0')}`;
+                                              } else if (sBoard >= 60) {
+                                                  const m = Math.floor(sBoard / 60);
+                                                  const sec = sBoard % 60;
+                                                  boardCompact = sec > 0 ? `${m}m${String(sec).padStart(2, '0')}` : `${m}m`;
                                               }
 
                                               return (
-                                                  <div className="bg-slate-900/80 border border-amber-500/40 rounded-2xl p-5 sm:p-6 space-y-3.5">
-                                                      <div className="flex items-start justify-between gap-3">
-                                                          <div>
-                                                              <span className="text-[11px] font-semibold uppercase tracking-wider text-amber-400">
-                                                                  Conseil du coach · {coachBadge}
-                                                              </span>
-                                                              <h3 className="text-base sm:text-lg font-bold text-slate-100 mt-0.5">
-                                                                  {coachTitle}
-                                                              </h3>
-                                                          </div>
-                                                          <div className="w-9 h-9 rounded-xl bg-amber-500/15 border border-amber-500/30 flex items-center justify-center text-amber-400 shrink-0">
-                                                              <IconTarget size={18} />
-                                                          </div>
-                                                      </div>
-                                                      <p className="text-xs text-slate-300 leading-relaxed">
-                                                          {coachText}
-                                                      </p>
+                                                  <div className={`bg-slate-900/80 border rounded-2xl p-5 sm:p-6 space-y-3 transition ${
+                                                      isGeneralOpen ? 'border-amber-500/60' : 'border-slate-800'
+                                                  }`}>
+                                                      {/* En-tête cliquable avec flèche accordéon */}
                                                       <button
                                                           type="button"
-                                                          onClick={coachAction}
-                                                          className="w-full py-2.5 px-4 bg-amber-500 hover:bg-amber-400 text-slate-950 rounded-xl font-bold text-xs sm:text-sm transition flex items-center justify-center gap-2"
+                                                          onClick={() => setExpandedStatsMode(prev => (prev === 'general' ? null : 'general'))}
+                                                          className="w-full text-left flex items-center justify-between gap-2 group"
                                                       >
-                                                          <IconPlay size={15} />
-                                                          <span>{coachBtnLabel}</span>
-                                                      </button>
-                                                  </div>
-                                              );
-                                          })()}
-                                          {/* Carte 1 : Bilan Global Tous Modes Confondus */}
-                                          <div className="bg-slate-900/80 border border-slate-800 rounded-2xl p-5 sm:p-6 space-y-5">
-                                              <div className="flex items-start justify-between gap-2">
-                                                  <div>
-                                                      <span className="text-[11px] font-semibold uppercase tracking-wider text-amber-400">Tous modes confondus</span>
-                                                      <h2 className="text-xl font-bold text-slate-100 mt-0.5">Bilan Général</h2>
-                                                  </div>
-                                                  <span className="text-xs font-mono font-bold text-amber-400 bg-slate-950/70 px-2.5 py-1 rounded-lg border border-slate-800 shrink-0">
-                                                      {gRate}% réussite
-                                                  </span>
-                                              </div>
-
-                                              {/* Compteur général Total / OK / KO */}
-                                              <div className="grid grid-cols-3 gap-2.5">
-                                                  <div className="bg-slate-950/70 p-3 rounded-xl border border-slate-800">
-                                                      <span className="text-[10px] uppercase text-slate-500 font-semibold block">Résolus</span>
-                                                      <span className="text-xl font-mono font-bold text-slate-100">{gTotal}</span>
-                                                  </div>
-                                                  <div className="bg-slate-950/70 p-3 rounded-xl border border-emerald-500/30">
-                                                      <span className="text-[10px] uppercase text-emerald-400 font-semibold block">OK</span>
-                                                      <span className="text-xl font-mono font-bold text-emerald-400">{gOk}</span>
-                                                  </div>
-                                                  <div className="bg-slate-950/70 p-3 rounded-xl border border-rose-500/30">
-                                                      <span className="text-[10px] uppercase text-rose-400 font-semibold block">KO</span>
-                                                      <span className="text-xl font-mono font-bold text-rose-400">{gKo}</span>
-                                                  </div>
-                                              </div>
-
-                                              {/* 1. Temps moyen OK vs KO */}
-                                              <div className="bg-slate-950/60 p-3.5 rounded-xl border border-slate-800 space-y-2.5">
-                                                  <span className="text-[11px] font-semibold uppercase tracking-wider text-slate-400 block">Temps moyen par problème</span>
-                                                  <div className="grid grid-cols-2 gap-2.5">
-                                                      <div className="bg-slate-900/90 px-3 py-2 rounded-lg border border-slate-800 flex items-center justify-between">
-                                                          <span className="text-xs font-semibold text-emerald-400">Sur OK</span>
-                                                          <span className="font-mono font-bold text-sm text-slate-100">
-                                                              {avgOkSec !== null ? formatTime(avgOkSec) : '--'}
-                                                          </span>
-                                                      </div>
-                                                      <div className="bg-slate-900/90 px-3 py-2 rounded-lg border border-slate-800 flex items-center justify-between">
-                                                          <span className="text-xs font-semibold text-rose-400">Sur KO</span>
-                                                          <span className="font-mono font-bold text-sm text-slate-100">
-                                                              {avgKoSec !== null ? formatTime(avgKoSec) : '--'}
-                                                          </span>
-                                                      </div>
-                                                  </div>
-                                                  <p className="text-[11px] text-slate-400 leading-snug">{paceHint}</p>
-                                              </div>
-
-                                              {/* 2. Précision selon la difficulté relative */}
-                                              <div className="bg-slate-950/60 p-3.5 rounded-xl border border-slate-800 space-y-2.5">
-                                                  <span className="text-[11px] font-semibold uppercase tracking-wider text-slate-400 block">Précision par difficulté relative</span>
-                                                  <div className="space-y-2.5">
-                                                      {diffBuckets.map(b => {
-                                                          const pct = b.data.total > 0 ? Math.round((b.data.ok / b.data.total) * 100) : 0;
-                                                          return (
-                                                              <div key={b.key} className="space-y-1">
-                                                                  <div className="flex justify-between items-center text-xs">
-                                                                      <span className="text-slate-200 font-medium">
-                                                                          {b.label} <span className="text-[10px] font-mono text-slate-400 ml-1">({b.sub})</span>
-                                                                      </span>
-                                                                      <span className="font-mono text-slate-300">
-                                                                          {b.data.total > 0 ? `${pct}% (${b.data.ok}/${b.data.total})` : '--'}
-                                                                      </span>
-                                                                  </div>
-                                                                  <div className="w-full h-1.5 bg-slate-900 rounded-full overflow-hidden">
-                                                                      <div
-                                                                          className={`h-full rounded-full transition-all ${pct >= 75 ? 'bg-emerald-500' : (pct >= 45 ? 'bg-amber-500' : 'bg-rose-500')}`}
-                                                                          style={{ width: b.data.total > 0 ? `${Math.max(4, pct)}%` : '0%' }}
-                                                                      />
-                                                                  </div>
+                                                          <div>
+                                                              <span className="text-[11px] font-semibold uppercase tracking-wider text-amber-400 block">
+                                                                  Tous modes confondus
+                                                              </span>
+                                                              <h2 className="text-xl font-bold text-slate-100 mt-0.5">
+                                                                  Bilan Général
+                                                              </h2>
+                                                          </div>
+                                                          <div className="flex items-center gap-2 shrink-0">
+                                                              <span className="text-xs font-mono font-bold text-amber-400 bg-slate-950/70 px-2.5 py-1 rounded-lg border border-slate-800">
+                                                                  {gTotal > 0 ? `${gRate}%` : '--'}
+                                                              </span>
+                                                              <div className={`p-1.5 rounded-lg border transition ${
+                                                                  isGeneralOpen
+                                                                      ? 'bg-amber-500/15 border-amber-500/40 text-amber-400'
+                                                                      : 'bg-slate-950/70 border-slate-800 text-slate-400 group-hover:border-slate-700'
+                                                              }`}>
+                                                                  <svg
+                                                                      width="16"
+                                                                      height="16"
+                                                                      viewBox="0 0 24 24"
+                                                                      fill="none"
+                                                                      stroke="currentColor"
+                                                                      strokeWidth="2"
+                                                                      strokeLinecap="round"
+                                                                      strokeLinejoin="round"
+                                                                      className={`transition-transform duration-200 ${isGeneralOpen ? 'rotate-180' : ''}`}
+                                                                  >
+                                                                      <path d="m6 9 6 6 6-6" />
+                                                                  </svg>
                                                               </div>
-                                                          );
-                                                      })}
-                                                  </div>
-                                              </div>
+                                                          </div>
+                                                      </button>
 
-                                              {/* 4. Meilleur Elo résolu & Taux de correction Chess.com */}
-                                              <div className="grid grid-cols-2 gap-2.5">
-                                                  <div className="bg-slate-950/70 p-3.5 rounded-xl border border-slate-800 space-y-0.5">
-                                                      <span className="text-[10px] uppercase text-slate-400 font-semibold block">Meilleur Elo résolu</span>
-                                                      <span className="text-xl font-mono font-bold text-amber-400 block">
-                                                          {globalStats.bestEloSolved > 0 ? `${globalStats.bestEloSolved}` : '--'}
-                                                      </span>
-                                                      <span className="text-[11px] text-slate-500 block">Plus gros problème réussi</span>
-                                                  </div>
-                                                  <div className="bg-slate-950/70 p-3.5 rounded-xl border border-slate-800 space-y-0.5">
-                                                      <span className="text-[10px] uppercase text-slate-400 font-semibold block">Correction Chess.com</span>
-                                                      <span className="text-xl font-mono font-bold text-emerald-400 block">
-                                                          {ccTotal > 0 ? `${ccRate}%` : '--'}
-                                                      </span>
-                                                      <span className="text-[11px] font-mono text-slate-500 block">
-                                                          {ccMastered} / {ccTotal} gaffes
-                                                      </span>
-                                                  </div>
-                                              </div>
-                                          </div>
+                                                      {/* Toujours visible : 4 encarts côte à côte (Résolus, OK, KO, Temps sur l'échiquier) */}
+                                                      <div className="grid grid-cols-4 gap-2 text-center">
+                                                          <div className="bg-slate-950/70 py-2 px-1.5 rounded-lg border border-slate-800">
+                                                              <span className="text-[9px] uppercase text-slate-500 font-semibold block truncate">Résolus</span>
+                                                              <span className="font-mono font-bold text-sm text-slate-100">{gTotal}</span>
+                                                          </div>
+                                                          <div className="bg-slate-950/70 py-2 px-1.5 rounded-lg border border-emerald-500/30">
+                                                              <span className="text-[9px] uppercase text-emerald-400 font-semibold block truncate">OK</span>
+                                                              <span className="font-mono font-bold text-sm text-emerald-400">{gOk}</span>
+                                                          </div>
+                                                          <div className="bg-slate-950/70 py-2 px-1.5 rounded-lg border border-rose-500/30">
+                                                              <span className="text-[9px] uppercase text-rose-400 font-semibold block truncate">KO</span>
+                                                              <span className="font-mono font-bold text-sm text-rose-400">{gKo}</span>
+                                                          </div>
+                                                          <div className="bg-slate-950/70 py-2 px-1.5 rounded-lg border border-slate-800" title="Temps actif cumulé sur l'échiquier">
+                                                              <span className="text-[9px] uppercase text-amber-400 font-semibold block truncate">Temps Total</span>
+                                                              <span className="font-mono font-bold text-sm text-amber-400">{boardCompact}</span>
+                                                          </div>
+                                                      </div>
 
-                                          {/* Carte 2 : Suivi des problèmes du mode Défi 5 minutes */}
-                                          <div className="bg-slate-900/80 border border-slate-800 rounded-2xl p-5 sm:p-6 space-y-5">
-                                              <div className="flex items-start justify-between gap-2">
-                                                  <div>
-                                                      <span className="text-[11px] font-semibold uppercase tracking-wider text-amber-400">Bilan Global</span>
-                                                      <h2 className="text-xl font-bold text-slate-100 mt-0.5">Mode Défi 5 minutes</h2>
-                                                  </div>
-                                                  <span className="text-xs font-mono text-slate-400 shrink-0">
-                                                      {classicSessions} session{classicSessions > 1 ? 's' : ''}
-                                                  </span>
-                                              </div>
+                                                      {/* Toujours visible : 2 encarts en dessous (Meilleur Elo résolu & Meilleure série consécutive) */}
+                                                      <div className="grid grid-cols-2 gap-2">
+                                                          <div className="bg-slate-950/70 px-3 py-2 rounded-lg border border-slate-800">
+                                                              <span className="text-[10px] text-slate-400 block truncate">Meilleur Elo résolu</span>
+                                                              <span className="font-mono font-bold text-xs sm:text-sm text-slate-100 block truncate mt-0.5">
+                                                                  {globalStats.bestEloSolved > 0 ? `${globalStats.bestEloSolved} Elo` : '--'}
+                                                              </span>
+                                                          </div>
+                                                          <div className="bg-slate-950/70 px-3 py-2 rounded-lg border border-slate-800">
+                                                              <span className="text-[10px] text-slate-400 block truncate">Meilleure série consécutive</span>
+                                                              <span className="font-mono font-bold text-xs sm:text-sm text-amber-400 block truncate mt-0.5">
+                                                                  {bestCleanStreak} OK
+                                                              </span>
+                                                          </div>
+                                                      </div>
 
-                                              <div className="grid grid-cols-3 gap-2.5">
-                                                  <div className="bg-slate-950/70 p-3 rounded-xl border border-slate-800">
-                                                      <span className="text-[10px] uppercase text-slate-500 font-semibold block">Résolus</span>
-                                                      <span className="text-xl font-mono font-bold text-slate-100">{classicTotal}</span>
-                                                  </div>
-                                                  <div className="bg-slate-950/70 p-3 rounded-xl border border-emerald-500/30">
-                                                      <span className="text-[10px] uppercase text-emerald-400 font-semibold block">OK</span>
-                                                      <span className="text-xl font-mono font-bold text-emerald-400">{classicOk}</span>
-                                                  </div>
-                                                  <div className="bg-slate-950/70 p-3 rounded-xl border border-rose-500/30">
-                                                      <span className="text-[10px] uppercase text-rose-400 font-semibold block">KO</span>
-                                                      <span className="text-xl font-mono font-bold text-rose-400">{classicKo}</span>
-                                                  </div>
-                                              </div>
-
-                                              <div className="bg-slate-950/60 p-3.5 rounded-xl border border-slate-800 space-y-2">
-                                                  <div className="flex justify-between items-center text-xs">
-                                                      <span className="font-semibold text-slate-300">Taux de réussite officiel</span>
-                                                      <span className="font-mono font-bold text-amber-400">{classicSuccessRate}%</span>
-                                                  </div>
-                                                  <div className="w-full h-2.5 bg-slate-950 rounded-full overflow-hidden flex border border-slate-800">
-                                                      {classicTotal > 0 ? (
-                                                          <>
-                                                              <div className="h-full bg-emerald-500 transition-all" style={{ width: `${(classicOk / classicTotal) * 100}%` }} />
-                                                              <div className="h-full bg-rose-500 transition-all" style={{ width: `${(classicKo / classicTotal) * 100}%` }} />
-                                                          </>
-                                                      ) : (
-                                                          <div className="h-full w-0" />
-                                                      )}
-                                                  </div>
-                                                  <div className="flex justify-between text-[11px] font-mono text-slate-400 pt-0.5">
-                                                      <span>Sans-faute (5/5) : <strong className="text-slate-200">{classicPerfect}</strong></span>
-                                                      <span>Temps moy. OK : <strong className="text-slate-200">{classicAvgSec !== null ? formatTime(classicAvgSec) : '--'}</strong></span>
-                                                  </div>
-                                              </div>
-
-                                              <div className="space-y-2.5">
-                                                  <div className="flex justify-between items-center text-xs">
-                                                      <span className="font-semibold text-slate-300">Dernières sessions</span>
-                                                      <span className="font-mono text-[11px] text-slate-500">{Math.min(5, recentClassicDays.length)} récentes</span>
-                                                  </div>
-                                                  {recentClassicDays.length === 0 ? (
-                                                      <p className="text-xs text-slate-400 bg-slate-950/60 p-3.5 rounded-xl border border-slate-800">
-                                                          Jouez une série Défi 5 minutes pour voir apparaître votre historique OK / KO.
-                                                      </p>
-                                                  ) : (
-                                                      <div className="space-y-2">
-                                                          {recentClassicDays.slice(0, 5).map(day => (
-                                                              <div key={day.key} className="flex items-center justify-between gap-3 bg-slate-950/60 px-3 py-2 rounded-xl border border-slate-800">
-                                                                  <span className="font-mono text-xs text-slate-300">{day.dateLabel}</span>
+                                                      {/* Volet dépliable via la flèche : Forme récente, Série en cours, Temps OK/KO & Difficulté */}
+                                                      {isGeneralOpen && (
+                                                          <div className="pt-3 border-t border-slate-800/80 space-y-3 animate-view-fade">
+                                                              {/* Forme récente (20 derniers problèmes) */}
+                                                              <div className="bg-slate-950/60 p-3.5 rounded-xl border border-slate-800 space-y-2.5">
+                                                                  <div className="flex items-center justify-between gap-2">
+                                                                      <span className="text-[11px] font-semibold uppercase tracking-wider text-slate-400">
+                                                                          Forme récente ({recentCount > 0 ? `${recentCount} dern.` : '20 dern.'})
+                                                                      </span>
+                                                                      {recentRate !== null ? (
+                                                                          <div className="flex items-center gap-1.5 font-mono text-xs">
+                                                                              <strong className="text-slate-100">{recentRate}%</strong>
+                                                                              <span className={`text-[11px] font-semibold px-1.5 py-0.5 rounded bg-slate-900 border border-slate-800 ${
+                                                                                  recentDelta > 0 ? 'text-emerald-400' : (recentDelta < 0 ? 'text-rose-400' : 'text-slate-400')
+                                                                              }`}>
+                                                                                  {recentDelta > 0 ? `+${recentDelta}%` : (recentDelta < 0 ? `${recentDelta}%` : '=')} vs moy.
+                                                                              </span>
+                                                                          </div>
+                                                                      ) : (
+                                                                          <span className="font-mono text-xs text-slate-500">--</span>
+                                                                      )}
+                                                                  </div>
                                                                   <div className="flex items-center gap-1">
-                                                                      {day.times.map((t, i) => {
-                                                                          const isKo = isFailedScore(t);
-                                                                          const isOk = t !== null && t !== undefined && t !== '' && !isKo;
+                                                                      {[...Array(20)].map((_, idx) => {
+                                                                          const hasVal = idx < recentCount;
+                                                                          const isOk = hasVal ? recentList[idx] : null;
+                                                                          const isLatest = hasVal && idx === recentCount - 1;
                                                                           return (
                                                                               <span
-                                                                                  key={i}
-                                                                                  className={`w-5 h-5 rounded flex items-center justify-center text-[10px] font-mono font-bold border ${
-                                                                                      isOk
-                                                                                          ? 'bg-emerald-500/20 border-emerald-500/40 text-emerald-400'
-                                                                                          : (isKo ? 'bg-rose-500/20 border-rose-500/40 text-rose-400' : 'bg-slate-900 border-slate-800 text-slate-600')
-                                                                                  }`}
-                                                                              >
-                                                                                  {i + 1}
-                                                                              </span>
+                                                                                  key={idx}
+                                                                                  title={hasVal ? `Problème #${idx + 1} : ${isOk ? 'OK' : 'KO'}` : 'Non joué'}
+                                                                                  className={`h-2.5 flex-1 rounded-sm transition-all ${
+                                                                                      !hasVal
+                                                                                          ? 'bg-slate-900 border border-slate-800/80'
+                                                                                          : (isOk ? 'bg-emerald-500' : 'bg-rose-500')
+                                                                                  } ${isLatest ? 'ring-1 ring-amber-400 scale-y-125' : ''}`}
+                                                                              />
                                                                           );
                                                                       })}
                                                                   </div>
-                                                                  <span className={`font-mono text-xs font-bold w-9 text-right ${day.okCount === 5 ? 'text-emerald-400' : 'text-slate-300'}`}>
-                                                                      {day.okCount}/{day.playedCount}
+                                                              </div>
+
+                                                              {/* Série sans indice en cours & total sans aide */}
+                                                              <div className="bg-slate-950/60 p-3.5 rounded-xl border border-slate-800 flex items-center justify-between gap-2">
+                                                                  <div>
+                                                                      <span className="text-[11px] font-semibold uppercase tracking-wider text-slate-400 block">
+                                                                          Série consécutive en cours
+                                                                      </span>
+                                                                      <span className="text-[11px] font-mono text-slate-500">
+                                                                          {cleanOkCount} OK résolus sans aide
+                                                                      </span>
+                                                                  </div>
+                                                                  <span className="font-mono font-bold text-sm px-2.5 py-1 rounded-lg bg-slate-900 border border-slate-800 text-amber-400 shrink-0">
+                                                                      {cleanStreak} OK
                                                                   </span>
                                                               </div>
-                                                          ))}
-                                                      </div>
-                                                  )}
+
+                                                              {/* Temps moyen OK vs KO */}
+                                                              <div className="bg-slate-950/60 p-3.5 rounded-xl border border-slate-800 space-y-2.5">
+                                                                  <span className="text-[11px] font-semibold uppercase tracking-wider text-slate-400 block">
+                                                                      Temps moyen par problème
+                                                                  </span>
+                                                                  <div className="grid grid-cols-2 gap-2.5">
+                                                                      <div className="bg-slate-900/90 px-3 py-2 rounded-lg border border-slate-800 flex items-center justify-between">
+                                                                          <span className="text-xs font-semibold text-emerald-400">Sur OK</span>
+                                                                          <span className="font-mono font-bold text-sm text-slate-100">
+                                                                              {avgOkSec !== null ? formatTime(avgOkSec) : '--'}
+                                                                          </span>
+                                                                      </div>
+                                                                      <div className="bg-slate-900/90 px-3 py-2 rounded-lg border border-slate-800 flex items-center justify-between">
+                                                                          <span className="text-xs font-semibold text-rose-400">Sur KO</span>
+                                                                          <span className="font-mono font-bold text-sm text-slate-100">
+                                                                              {avgKoSec !== null ? formatTime(avgKoSec) : '--'}
+                                                                          </span>
+                                                                      </div>
+                                                                  </div>
+                                                                  <p className="text-[11px] text-slate-400 leading-snug">{paceHint}</p>
+                                                              </div>
+
+                                                              {/* Précision selon la difficulté relative */}
+                                                              <div className="bg-slate-950/60 p-3.5 rounded-xl border border-slate-800 space-y-2.5">
+                                                                  <span className="text-[11px] font-semibold uppercase tracking-wider text-slate-400 block">
+                                                                      Précision par difficulté relative
+                                                                  </span>
+                                                                  <div className="space-y-2.5">
+                                                                      {diffBuckets.map(b => {
+                                                                          const pct = b.data.total > 0 ? Math.round((b.data.ok / b.data.total) * 100) : 0;
+                                                                          return (
+                                                                              <div key={b.key} className="space-y-1">
+                                                                                  <div className="flex justify-between items-center text-xs">
+                                                                                      <span className="text-slate-200 font-medium">
+                                                                                          {b.label} <span className="text-[10px] font-mono text-slate-400 ml-1">({b.sub})</span>
+                                                                                      </span>
+                                                                                      <span className="font-mono text-slate-300">
+                                                                                          {b.data.total > 0 ? `${pct}% (${b.data.ok}/${b.data.total})` : '--'}
+                                                                                      </span>
+                                                                                  </div>
+                                                                                  <div className="w-full h-1.5 bg-slate-900 rounded-full overflow-hidden">
+                                                                                      <div
+                                                                                          className={`h-full rounded-full transition-all ${pct >= 75 ? 'bg-emerald-500' : (pct >= 45 ? 'bg-amber-500' : 'bg-rose-500')}`}
+                                                                                          style={{ width: b.data.total > 0 ? `${Math.max(4, pct)}%` : '0%' }}
+                                                                                      />
+                                                                                  </div>
+                                                                              </div>
+                                                                          );
+                                                                      })}
+                                                                  </div>
+                                                              </div>
+                                                          </div>
+                                                      )}
+                                                  </div>
+                                              );
+                                          })()}
+
+                                          {/* Carte 2 : Bilan par Mode (Option A : Lignes dépliables en accordéon) */}
+                                          <div className="bg-slate-900/80 border border-slate-800 rounded-2xl p-5 sm:p-6 space-y-4">
+                                              <div className="flex items-start justify-between gap-2">
+                                                  <div>
+                                                      <span className="text-[11px] font-semibold uppercase tracking-wider text-amber-400">Détail par discipline</span>
+                                                      <h2 className="text-xl font-bold text-slate-100 mt-0.5">Bilan par Mode</h2>
+                                                  </div>
+                                                  <span className="text-xs font-mono text-slate-400 shrink-0">
+                                                      Touchez un mode
+                                                  </span>
+                                              </div>
+
+                                              <div className="space-y-2">
+                                                  {MODES_STATS_LIST.map((m) => {
+                                                      const isOpen = expandedStatsMode === m.key;
+                                                      const ModIcon = m.Icon;
+                                                      const rateColor = m.total === 0
+                                                          ? 'text-slate-500'
+                                                          : (m.rate >= 70 ? 'text-emerald-400' : (m.rate >= 45 ? 'text-amber-400' : 'text-rose-400'));
+
+                                                      return (
+                                                          <div
+                                                              key={m.key}
+                                                              className={`rounded-xl border transition overflow-hidden ${
+                                                                  isOpen
+                                                                      ? 'bg-slate-950/70 border-amber-500/60'
+                                                                      : 'bg-slate-950/60 border-slate-800 hover:border-slate-700'
+                                                              }`}
+                                                          >
+                                                              <button
+                                                                  type="button"
+                                                                  onClick={() => setExpandedStatsMode(prev => (prev === m.key ? null : m.key))}
+                                                                  className="w-full px-3.5 py-3 text-left flex items-center justify-between gap-3"
+                                                              >
+                                                                  <div className="flex items-center gap-3 min-w-0">
+                                                                      <div className={`p-2 rounded-lg border shrink-0 ${
+                                                                          isOpen
+                                                                              ? 'bg-amber-500/15 border-amber-500/35 text-amber-400'
+                                                                              : 'bg-slate-900 border-slate-800 text-slate-400'
+                                                                      }`}>
+                                                                          <ModIcon size={15} />
+                                                                      </div>
+                                                                      <div className="min-w-0">
+                                                                          <div className="text-xs sm:text-sm font-bold text-slate-100 truncate">
+                                                                              {m.title}
+                                                                              {m.ranked && (
+                                                                                  <span className="text-[11px] font-semibold text-amber-400">
+                                                                                      <span className="text-slate-500 mx-1 font-normal">|</span>Classé
+                                                                                  </span>
+                                                                              )}
+                                                                          </div>
+                                                                          <div className="text-[11px] font-mono text-slate-400 truncate">
+                                                                              {m.sessions} {m.sessionUnit} · {m.total} résolus
+                                                                          </div>
+                                                                      </div>
+                                                                  </div>
+
+                                                                  <div className="flex items-center gap-2.5 shrink-0">
+                                                                      <div className="hidden sm:flex w-14 h-1.5 bg-slate-900 rounded-full overflow-hidden border border-slate-800">
+                                                                          {m.total > 0 && (
+                                                                              <>
+                                                                                  <div className="h-full bg-emerald-500" style={{ width: `${(m.ok / m.total) * 100}%` }} />
+                                                                                  <div className="h-full bg-rose-500" style={{ width: `${(m.ko / m.total) * 100}%` }} />
+                                                                              </>
+                                                                          )}
+                                                                      </div>
+                                                                      <span className={`font-mono font-bold text-xs sm:text-sm w-10 text-right ${rateColor}`}>
+                                                                          {m.total > 0 ? `${m.rate}%` : '--'}
+                                                                      </span>
+                                                                      <svg
+                                                                          width="16"
+                                                                          height="16"
+                                                                          viewBox="0 0 24 24"
+                                                                          fill="none"
+                                                                          stroke="currentColor"
+                                                                          strokeWidth="2"
+                                                                          strokeLinecap="round"
+                                                                          strokeLinejoin="round"
+                                                                          className={`text-slate-400 transition-transform duration-200 ${isOpen ? 'rotate-180 text-amber-400' : ''}`}
+                                                                      >
+                                                                          <path d="m6 9 6 6 6-6" />
+                                                                      </svg>
+                                                                  </div>
+                                                              </button>
+
+                                                              {isOpen && (
+                                                                  <div className="px-3.5 pb-3.5 pt-2 border-t border-slate-800/80 space-y-2.5 animate-view-fade">
+                                                                      <div className="grid grid-cols-4 gap-2 text-center">
+                                                                          <div className="bg-slate-900/90 py-2 px-1.5 rounded-lg border border-slate-800">
+                                                                              <span className="text-[9px] uppercase text-slate-500 font-semibold block">Résolus</span>
+                                                                              <span className="font-mono font-bold text-sm text-slate-100">{m.total}</span>
+                                                                          </div>
+                                                                          <div className="bg-slate-900/90 py-2 px-1.5 rounded-lg border border-emerald-500/30">
+                                                                              <span className="text-[9px] uppercase text-emerald-400 font-semibold block">OK</span>
+                                                                              <span className="font-mono font-bold text-sm text-emerald-400">{m.ok}</span>
+                                                                          </div>
+                                                                          <div className="bg-slate-900/90 py-2 px-1.5 rounded-lg border border-rose-500/30">
+                                                                              <span className="text-[9px] uppercase text-rose-400 font-semibold block">KO</span>
+                                                                              <span className="font-mono font-bold text-sm text-rose-400">{m.ko}</span>
+                                                                          </div>
+                                                                          <div className="bg-slate-900/90 py-2 px-1.5 rounded-lg border border-slate-800">
+                                                                              <span className="text-[9px] uppercase text-amber-400 font-semibold block truncate">{m.sessionLabel}</span>
+                                                                              <span className="font-mono font-bold text-sm text-amber-400">{m.sessions}</span>
+                                                                          </div>
+                                                                      </div>
+
+                                                                      <div className="grid grid-cols-2 gap-2">
+                                                                          <div className="bg-slate-900/90 px-3 py-2 rounded-lg border border-slate-800">
+                                                                              <span className="text-[10px] text-slate-400 block truncate">{m.spec1Label}</span>
+                                                                              <span className="font-mono font-bold text-xs sm:text-sm text-slate-100 block truncate mt-0.5">{m.spec1Value}</span>
+                                                                          </div>
+                                                                          <div className="bg-slate-900/90 px-3 py-2 rounded-lg border border-slate-800">
+                                                                              <span className="text-[10px] text-slate-400 block truncate">{m.spec2Label}</span>
+                                                                              <span className="font-mono font-bold text-xs sm:text-sm text-amber-400 block truncate mt-0.5">{m.spec2Value}</span>
+                                                                          </div>
+                                                                      </div>
+
+                                                                      {m.key === 'daily' && recentClassicDays.length > 0 && (
+                                                                          <div className="pt-1 space-y-1.5">
+                                                                              <span className="text-[10px] uppercase tracking-wider font-semibold text-slate-400 block">
+                                                                                  Derniers lots joués
+                                                                              </span>
+                                                                              {recentClassicDays.slice(0, 5).map(day => (
+                                                                                  <div key={day.key} className="flex items-center justify-between gap-2 bg-slate-900/90 px-2.5 py-1.5 rounded-lg border border-slate-800">
+                                                                                      <span className="font-mono text-[11px] text-slate-300 truncate">{day.dateLabel}</span>
+                                                                                      <div className="flex items-center gap-1 shrink-0">
+                                                                                          {day.times.map((t, i) => {
+                                                                                              const isKo = isFailedScore(t);
+                                                                                              const isOk = t !== null && t !== undefined && t !== '' && !isKo;
+                                                                                              return (
+                                                                                                  <span
+                                                                                                      key={i}
+                                                                                                      className={`w-4 h-4 rounded flex items-center justify-center text-[9px] font-mono font-bold border ${
+                                                                                                          isOk
+                                                                                                              ? 'bg-emerald-500/20 border-emerald-500/40 text-emerald-400'
+                                                                                                              : (isKo ? 'bg-rose-500/20 border-rose-500/40 text-rose-400' : 'bg-slate-950 border-slate-800 text-slate-600')
+                                                                                                      }`}
+                                                                                                  >
+                                                                                                      {i + 1}
+                                                                                                  </span>
+                                                                                              );
+                                                                                          })}
+                                                                                      </div>
+                                                                                      <span className={`font-mono text-[11px] font-bold w-8 text-right shrink-0 ${day.okCount === 5 ? 'text-emerald-400' : 'text-slate-300'}`}>
+                                                                                          {day.okCount}/{day.playedCount}
+                                                                                      </span>
+                                                                                  </div>
+                                                                              ))}
+                                                                          </div>
+                                                                      )}
+                                                                  </div>
+                                                              )}
+                                                          </div>
+                                                      );
+                                                  })}
                                               </div>
                                           </div>
 
@@ -6184,10 +6710,13 @@
                                                       setPendingConfirm('reset_all_stats');
                                                       return;
                                                   }
+                                                  activeBoardSecBufferRef.current = 0;
                                                   const emptyGlobal = {
                                                       total: 0, ok: 0, ko: 0,
                                                       okTimeSum: 0, okTimeCount: 0, koTimeSum: 0, koTimeCount: 0,
-                                                      bestEloSolved: 0, byMode: {},
+                                                      boardTimeSec: 0, recentOutcomes: [],
+                                                      currentCleanStreak: 0, bestCleanStreak: 0, cleanOk: 0,
+                                                      bestEloSolved: 0, byMode: {}, modeMeta: {}, lastSessionKeys: [],
                                                       diff: {
                                                           comfort: { ok: 0, total: 0 },
                                                           level: { ok: 0, total: 0 },
@@ -6250,10 +6779,9 @@
                                           </button>
                                       </div>
                                   </div>
+								</div>
                               );
                           })()}
-
-                          {/* ==================== ONGLET 4 : PROFIL ==================== */}
 
                           {/* ==================== ONGLET 4 : PROFIL ==================== */}
                           {homeTab === 'profile' && (
