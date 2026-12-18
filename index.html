@@ -349,47 +349,61 @@
             return { solvedCount, totalTime };
         };
 
-        // Formatage PGN robuste et officiel (1.e4 e5 2.Cf3...)
-        const formatPV = (fen, uciLine) => {
-            const rawMoves = uciLine.trim().split(' ').slice(0, 5); 
-            if (!window.Chess || !fen) return rawMoves.join(' ');
-            
+        // Traduction de la notation anglaise (N,B,R,Q,K) en notation française officielle (C,F,T,D,R)
+        const toFrenchSAN = (san) => {
+            if (!san) return '';
+            const map = { N: 'C', B: 'F', R: 'T', Q: 'D', K: 'R' };
+            return san.replace(/[NBRQK]/g, m => map[m] || m);
+        };
+
+        const formatBestMoveSAN = (fen, uci) => {
+            if (!window.Chess || !fen || !uci || uci.length < 4) return uci || '';
             try {
                 const tempGame = new window.Chess(fen);
-                let sanMoves = [];
-                for (let uci of rawMoves) {
-                    if (uci.length < 4 || uci.length > 5) break; 
-                    
+                const mv = tempGame.move({
+                    from: uci.substring(0, 2),
+                    to: uci.substring(2, 4),
+                    promotion: uci.length === 5 ? uci[4] : 'q'
+                });
+                return mv ? toFrenchSAN(mv.san) : uci;
+            } catch (e) {
+                return uci;
+            }
+        };
+
+        // Formatage PGN robuste et officiel en français (1.e4 e5 2.Cf3...)
+        const formatPV = (fen, uciLine) => {
+            const rawMoves = (uciLine || '').trim().split(/\s+/).filter(Boolean).slice(0, 5);
+            if (!window.Chess || !fen) return rawMoves.join(' ');
+
+            try {
+                const tempGame = new window.Chess(fen);
+                const sanMoves = [];
+                for (const uci of rawMoves) {
+                    if (uci.length < 4 || uci.length > 5) break;
+
                     const turn = tempGame.turn();
-                    const currentFen = tempGame.fen();
-                    const fenParts = currentFen.split(' ');
-                    const moveNum = fenParts[5]; 
-                    
-                    const move = tempGame.move({ 
-                        from: uci.substring(0, 2), 
-                        to: uci.substring(2, 4), 
-                        promotion: uci.length === 5 ? uci[4] : 'q' 
+                    const moveNum = tempGame.fen().split(' ')[5];
+                    const move = tempGame.move({
+                        from: uci.substring(0, 2),
+                        to: uci.substring(2, 4),
+                        promotion: uci.length === 5 ? uci[4] : 'q'
                     });
-                    
+
                     if (!move) {
                         sanMoves.push(uci);
                         break;
                     }
-                    
-                    let moveStr = "";
+
+                    const frSan = toFrenchSAN(move.san);
                     if (turn === 'w') {
-                        moveStr = `${moveNum}.${move.san}`;
+                        sanMoves.push(`${moveNum}.${frSan}`);
                     } else {
-                        if (sanMoves.length === 0) {
-                            moveStr = `${moveNum}...${move.san}`;
-                        } else {
-                            moveStr = move.san;
-                        }
+                        sanMoves.push(sanMoves.length === 0 ? `${moveNum}...${frSan}` : frSan);
                     }
-                    sanMoves.push(moveStr);
                 }
-                return sanMoves.length > 0 ? sanMoves.join(' ') : rawMoves.join(' ');
-            } catch(e) {
+                return sanMoves.join(' ');
+            } catch (e) {
                 return rawMoves.join(' ');
             }
         };
@@ -424,10 +438,11 @@
                         sanMoves.push(uci);
                         break;
                     }
+                    const frSan = toFrenchSAN(mv.san);
                     if (turn === 'w') {
-                        sanMoves.push(`${moveNum}.${mv.san}`);
+                        sanMoves.push(`${moveNum}.${frSan}`);
                     } else {
-                        sanMoves.push(sanMoves.length === 0 ? `${moveNum}...${mv.san}` : mv.san);
+                        sanMoves.push(sanMoves.length === 0 ? `${moveNum}...${frSan}` : frSan);
                     }
                 }
                 return sanMoves.join(' ');
@@ -610,6 +625,173 @@
         const IconVolumeOff = ({ size = 17, className = "" }) => <svg width={size} height={size} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.75" strokeLinecap="round" strokeLinejoin="round" className={className}><polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"/><line x1="22" x2="16" y1="9" y2="15"/><line x1="16" x2="22" y1="9" y2="15"/></svg>;
         const IconDatabase = ({ size = 15, className = "" }) => <svg width={size} height={size} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.75" strokeLinecap="round" strokeLinejoin="round" className={className}><ellipse cx="12" cy="5" rx="9" ry="3"/><path d="M3 5V19A9 3 0 0 0 21 19V5"/><path d="M3 12A9 3 0 0 0 21 12"/></svg>;
         
+		// Formatage lisible de la date du jour du problème (ex: "2026-12-18" -> "Ven. 18/12/2026")
+        const formatProblemDateLabel = (dateStr) => {
+            if (!dateStr || typeof dateStr !== 'string') return '';
+            const parts = dateStr.split('-').map(Number);
+            if (parts.length !== 3 || parts.some(isNaN)) return dateStr;
+            const dt = new Date(parts[0], parts[1] - 1, parts[2]);
+            const days = ['Dim.', 'Lun.', 'Mar.', 'Mer.', 'Jeu.', 'Ven.', 'Sam.'];
+            const dd = String(parts[2]).padStart(2, '0');
+            const mm = String(parts[1]).padStart(2, '0');
+            return `${days[dt.getDay()]} ${dd}/${mm}/${parts[0]}`;
+        };
+
+        // Extrait le coup joué pendant la partie Chess.com (notation française + cases UCI pour la flèche)
+        const getChessComBlunderDetails = (puz) => {
+            if (!puz || !puz.id?.startsWith('cc_')) return null;
+            const lines = (puz.explanation || '').split('\n');
+            const gameContext = puz.gameHeader || (lines[0] ? lines[0].split('|')[0].trim() : 'Partie Chess.com');
+
+            let rawSan = puz.playedSan || '';
+            if (!rawSan && lines[1]) {
+                const m = lines[1].match(/Joué\s*:\s*([^\s—\-]+)/);
+                if (m && m[1]) rawSan = m[1].trim();
+            }
+            const playedSan = toFrenchSAN(rawSan);
+
+            let playedUci = puz.playedUci || '';
+            if (!playedUci && rawSan && window.Chess && puz.fen && Array.isArray(puz.moves) && puz.moves[0]) {
+                try {
+                    const temp = new window.Chess(puz.fen);
+                    const setupUci = puz.moves[0];
+                    const okSetup = temp.move({
+                        from: setupUci.substring(0, 2),
+                        to: setupUci.substring(2, 4),
+                        promotion: setupUci.length === 5 ? setupUci[4] : 'q'
+                    });
+                    if (okSetup) {
+                        let mv = temp.move(rawSan);
+                        if (!mv) {
+                            const enMap = { C: 'N', F: 'B', T: 'R', D: 'Q', R: 'K' };
+                            const enSan = rawSan.replace(/[CFTDR]/g, ch => enMap[ch] || ch);
+                            mv = temp.move(enSan);
+                        }
+                        if (mv) {
+                            playedUci = mv.from + mv.to + (mv.promotion ? mv.promotion : '');
+                        }
+                    }
+                } catch (e) {}
+            }
+
+            return { gameContext, playedSan, playedUci };
+        };
+
+        // Entrelace les gaffes par partie pour ne jamais avoir 2, 3 ou 4 gaffes de la même partie à la suite
+        const getChessComGameGroup = (puz) => {
+            if (!puz) return 'unknown';
+            if (puz.gameKey) return puz.gameKey;
+            if (puz.id?.startsWith('cc_')) {
+                const lastUnderscore = puz.id.lastIndexOf('_');
+                if (lastUnderscore > 3) return puz.id.slice(0, lastUnderscore);
+            }
+            return ((puz.explanation || '').split('\n')[0] || puz.id || 'unknown').trim();
+        };
+
+        const interleaveChessComBlunders = (puzzlesList, seedStr) => {
+            if (!Array.isArray(puzzlesList) || puzzlesList.length <= 1) return puzzlesList ? [...puzzlesList] : [];
+            const rng = getSeededRandom(seedStr || `${Date.now()}`);
+            const groupsMap = new Map();
+            puzzlesList.forEach(p => {
+                const gKey = getChessComGameGroup(p);
+                if (!groupsMap.has(gKey)) groupsMap.set(gKey, []);
+                groupsMap.get(gKey).push(p);
+            });
+
+            const buckets = Array.from(groupsMap.entries()).map(([gKey, items]) => ({
+                gKey,
+                items: shuffleArray(items, `${seedStr}_${gKey}`)
+            }));
+            const shuffledBuckets = shuffleArray(buckets, `${seedStr}_buckets`);
+
+            const result = [];
+            let lastGameKey = null;
+            while (true) {
+                const active = shuffledBuckets.filter(b => b.items.length > 0);
+                if (active.length === 0) break;
+                const diffGame = active.filter(b => b.gKey !== lastGameKey);
+                const pool = diffGame.length > 0 ? diffGame : active;
+                const maxRemaining = Math.max(...pool.map(b => b.items.length));
+                const topCandidates = pool.filter(b => b.items.length === maxRemaining);
+                const chosen = topCandidates[Math.floor(rng() * topCandidates.length)] || topCandidates[0];
+                result.push(chosen.items.shift());
+                lastGameKey = chosen.gKey;
+            }
+            return result;
+        };
+
+        // Regroupe toujours les carrés complétés en tête (1, 2, 3...) sans jamais laisser de trou
+        const compactChessComQueue = (puzzles, results) => {
+            const donePuzzles = [];
+            const doneResults = [];
+            const todoPuzzles = [];
+            const todoResults = [];
+            for (let i = 0; i < puzzles.length; i++) {
+                const r = results[i] ?? null;
+                if (r !== null) {
+                    donePuzzles.push(puzzles[i]);
+                    doneResults.push(r);
+                } else {
+                    todoPuzzles.push(puzzles[i]);
+                    todoResults.push(null);
+                }
+            }
+            return {
+                puzzles: [...donePuzzles, ...todoPuzzles],
+                results: [...doneResults, ...todoResults],
+                firstOpenIdx: donePuzzles.length
+            };
+        };
+
+        // Remise à zéro unique des anciennes statistiques pour repartir sur une base 100 % saine
+        // (conserve le compte Chess.com, les gaffes importées, l'Elo actuel et les préférences)
+        const ensureCleanStatsBaseline = () => {
+            try {
+                if (localStorage.getItem('tactic_stats_baseline_v2') === 'true') return;
+                [
+                    'tactic_global_stats',
+                    'tactic_theme_stats',
+                    'chessDaily_history_elo',
+                    'chessSurvival_history',
+                    'tactic_activity_log',
+                    'tactic_routine_session',
+                    'tactic_themes_session',
+                    'tactic_chesscom_session',
+                    'chessWoodpecker_state',
+                    'tactic_daily_sets'
+                ].forEach(k => localStorage.removeItem(k));
+
+                const rawRated = localStorage.getItem('tactic_rated_state');
+                if (rawRated) {
+                    const parsedRated = JSON.parse(rawRated);
+                    const curElo = parsedRated.elo || 1900;
+                    localStorage.setItem('tactic_rated_state', JSON.stringify({
+                        elo: curElo,
+                        peakElo: curElo,
+                        played: 0,
+                        solved: 0,
+                        lastDelta: null,
+                        calibratedFromChessCom: Boolean(parsedRated.calibratedFromChessCom),
+                        history: [curElo],
+                        seenIds: []
+                    }));
+                }
+
+                const rawCC = localStorage.getItem('tactic_chesscom_puzzles');
+                if (rawCC) {
+                    const parsedCC = JSON.parse(rawCC);
+                    if (Array.isArray(parsedCC)) {
+                        localStorage.setItem('tactic_chesscom_puzzles', JSON.stringify(
+                            parsedCC.map(p => ({ ...p, mastered: false }))
+                        ));
+                    }
+                }
+
+                localStorage.setItem('tactic_stats_baseline_v2', 'true');
+            } catch (e) {}
+        };
+        ensureCleanStatsBaseline();
+		
 		const TRAINING_TIERS = {
             fondamentaux: {
                 key: 'fondamentaux',
@@ -1026,17 +1208,102 @@
               localStorage.setItem('tactic_target_elo', String(clamped));
           };
 
-          // Si l'Elo dynamique dépasse l'objectif, on passe automatiquement au palier suivant
+          // Indice progressif (1 seul bouton : Indice -> Voir la solution)
+          const [hintSquare, setHintSquare] = useState(null);
+          const [hintUsed, setHintUsed] = useState(false);
+
           useEffect(() => {
-              if (targetElo < minTargetElo) {
-                  const nextGoal = computeDefaultTargetElo(ratedState.elo);
+              setHintUsed(false);
+              setHintSquare(null);
+          }, [currentPuzzleIdx, dailyPuzzles, woodpeckerPuzzles, gameMode, view]);
+
+          useEffect(() => {
+              if (puzzleState === 'playing' && maxHistoryIndex <= 1) {
+                  setHintUsed(false);
+                  setHintSquare(null);
+              } else {
+                  setHintSquare(null);
+              }
+          }, [maxHistoryIndex, puzzleState, isAnalysisActive]);
+
+          const triggerHint = () => {
+              if (puzzleState !== 'playing' || isAnimating) return;
+              if (historyIndex !== maxHistoryIndex) {
+                  navigateHistory(maxHistoryIndex - historyIndex);
+              }
+              const nextUci = currentLine[maxHistoryIndex];
+              if (nextUci && nextUci.length >= 4) {
+                  setHintSquare(nextUci.substring(0, 2));
+                  setHintUsed(true);
+              }
+          };
+
+          // Écran de passage de cap (franchissement de l'objectif Elo)
+          const [milestoneModal, setMilestoneModal] = useState(null);
+          const [milestoneNextInput, setMilestoneNextInput] = useState('');
+          const prevEloForMilestoneRef = useRef(ratedState.elo);
+
+          useEffect(() => {
+              const prevElo = prevEloForMilestoneRef.current;
+              const currElo = ratedState.elo;
+              prevEloForMilestoneRef.current = currElo;
+
+              const crossedBySolving = prevElo < targetElo && currElo >= targetElo && ratedState.lastDelta !== null && ratedState.lastDelta > 0;
+
+              if (crossedBySolving) {
+                  const reachedGoal = targetElo;
+                  const nextGoal = Math.max(currElo + 50, computeDefaultTargetElo(currElo));
+                  setTargetElo(nextGoal);
+                  setTargetEloInput(String(nextGoal));
+                  localStorage.setItem('tactic_target_elo', String(nextGoal));
+                  setMilestoneNextInput(String(nextGoal));
+                  setMilestoneModal({
+                      reachedGoal,
+                      newElo: currElo,
+                      delta: ratedState.lastDelta,
+                      suggestedGoal: nextGoal
+                  });
+              } else if (targetElo < minTargetElo) {
+                  const nextGoal = computeDefaultTargetElo(currElo);
                   setTargetElo(nextGoal);
                   setTargetEloInput(String(nextGoal));
                   localStorage.setItem('tactic_target_elo', String(nextGoal));
               }
-          }, [minTargetElo, targetElo, ratedState.elo]);
+          }, [ratedState.elo, ratedState.lastDelta, minTargetElo, targetElo]);
 
-          const getHistoryKey = (date) => `${date}_perso`;
+          // Installation PWA hors-ligne
+          const [deferredPwaPrompt, setDeferredPwaPrompt] = useState(null);
+          const [isPwaInstalled, setIsPwaInstalled] = useState(() =>
+              window.matchMedia('(display-mode: standalone)').matches || window.navigator.standalone === true
+          );
+
+          useEffect(() => {
+              const onBeforeInstall = (e) => {
+                  e.preventDefault();
+                  setDeferredPwaPrompt(e);
+              };
+              const onAppInstalled = () => {
+                  setIsPwaInstalled(true);
+                  setDeferredPwaPrompt(null);
+              };
+              window.addEventListener('beforeinstallprompt', onBeforeInstall);
+              window.addEventListener('appinstalled', onAppInstalled);
+              return () => {
+                  window.removeEventListener('beforeinstallprompt', onBeforeInstall);
+                  window.removeEventListener('appinstalled', onAppInstalled);
+              };
+          }, []);
+
+          const handleInstallPwa = async () => {
+              if (!deferredPwaPrompt) return;
+              deferredPwaPrompt.prompt();
+              try {
+                  const choice = await deferredPwaPrompt.userChoice;
+                  if (choice?.outcome === 'accepted') setIsPwaInstalled(true);
+              } catch (e) {}
+              setDeferredPwaPrompt(null);
+          };
+		  const getHistoryKey = (date) => `${date}_perso`;
 
           // Redirige vers Routine si l'ancien mode 'rated' était actif
           useEffect(() => {
@@ -1125,15 +1392,24 @@
               else localStorage.removeItem('tactic_chesscom_session');
           };
 
-          // 1. STATISTIQUES GLOBALES (TOUS MODES) & PAR THÈME
-          const recordThemeOutcome = (puzzle, isSolved) => {
+          const lastOutcomeGuardRef = useRef({ key: '', ts: 0 });
+
+          // 1. STATISTIQUES GLOBALES (TOUS MODES & TOUS ELO CONFONDUS) & PAR THÈME
+          const recordThemeOutcome = (puzzle, isSolved, modeKey = gameMode) => {
               if (!puzzle) return;
 
-              // Statistiques globales : OK/KO, temps OK vs KO, difficulté relative, meilleur Elo résolu
+              const nowTs = Date.now();
+              const guardKey = `${modeKey}_${currentPuzzleIdx}_${puzzle.id || ''}_${isSolved ? '1' : '0'}`;
+              if (lastOutcomeGuardRef.current.key === guardKey && (nowTs - lastOutcomeGuardRef.current.ts) < 400) {
+                  return;
+              }
+              lastOutcomeGuardRef.current = { key: guardKey, ts: nowTs };
+
               const elapsed = Math.min(600, Math.max(1, currentPuzzleTimeRef.current || 1));
               const userElo = ratedState.elo || 1500;
               const puzElo = parseInt(puzzle.elo, 10) || userElo;
               const bucket = puzElo < userElo - 150 ? 'comfort' : (puzElo > userElo + 150 ? 'challenge' : 'level');
+              const mKey = modeKey || 'other';
 
               setGlobalStats(prev => {
                   const prevDiff = prev.diff || {
@@ -1142,6 +1418,8 @@
                       challenge: { ok: 0, total: 0 }
                   };
                   const bCur = prevDiff[bucket] || { ok: 0, total: 0 };
+                  const prevByMode = prev.byMode || {};
+                  const mCur = prevByMode[mKey] || { ok: 0, ko: 0, total: 0 };
                   const next = {
                       ...prev,
                       total: (prev.total || 0) + 1,
@@ -1151,9 +1429,17 @@
                       okTimeCount: (prev.okTimeCount || 0) + (isSolved ? 1 : 0),
                       koTimeSum: (prev.koTimeSum || 0) + (isSolved ? 0 : elapsed),
                       koTimeCount: (prev.koTimeCount || 0) + (isSolved ? 0 : 1),
-                      bestEloSolved: isSolved && puzzle.elo
+                      bestEloSolved: isSolved && puzzle.elo && !puzzle.id?.startsWith('cc_')
                           ? Math.max(prev.bestEloSolved || 0, parseInt(puzzle.elo, 10) || 0)
                           : (prev.bestEloSolved || 0),
+                      byMode: {
+                          ...prevByMode,
+                          [mKey]: {
+                              ok: (mCur.ok || 0) + (isSolved ? 1 : 0),
+                              ko: (mCur.ko || 0) + (isSolved ? 0 : 1),
+                              total: (mCur.total || 0) + 1
+                          }
+                      },
                       diff: {
                           ...prevDiff,
                           [bucket]: {
@@ -1166,7 +1452,6 @@
                   return next;
               });
 
-              // Statistiques par thème Lichess
               if (!puzzle.themes || puzzle.themes.length === 0) return;
               setThemeStats(prev => {
                   const next = { ...prev };
@@ -1179,6 +1464,44 @@
                   localStorage.setItem('tactic_theme_stats', JSON.stringify(next));
                   return next;
               });
+          };
+
+          const resetAllUserStatistics = () => {
+              const emptyGlobal = {
+                  total: 0, ok: 0, ko: 0,
+                  okTimeSum: 0, okTimeCount: 0, koTimeSum: 0, koTimeCount: 0,
+                  bestEloSolved: 0, byMode: {},
+                  diff: { comfort: { ok: 0, total: 0 }, level: { ok: 0, total: 0 }, challenge: { ok: 0, total: 0 } }
+              };
+              setGlobalStats(emptyGlobal);
+              localStorage.setItem('tactic_global_stats', JSON.stringify(emptyGlobal));
+              setThemeStats({});
+              localStorage.removeItem('tactic_theme_stats');
+              setHistory({});
+              localStorage.removeItem('chessDaily_history_elo');
+              setDailySets({});
+              localStorage.removeItem('tactic_daily_sets');
+              setSurvivalHistory({});
+              localStorage.removeItem('chessSurvival_history');
+              setActivityLog({});
+              localStorage.removeItem('tactic_activity_log');
+              saveRoutineSession(null);
+              saveThemesSession(null);
+              saveChessComSession(null);
+              setWoodpeckerState(null);
+              localStorage.removeItem('chessWoodpecker_state');
+              setChessComPuzzles(prev => {
+                  const resetCC = (prev || []).map(p => ({ ...p, mastered: false }));
+                  localStorage.setItem('tactic_chesscom_puzzles', JSON.stringify(resetCC));
+                  return resetCC;
+              });
+              setRatedState(prev => {
+                  const curElo = prev.elo || 1900;
+                  const nextRated = { ...prev, elo: curElo, peakElo: curElo, played: 0, solved: 0, lastDelta: null, history: [curElo], seenIds: [] };
+                  localStorage.setItem('tactic_rated_state', JSON.stringify(nextRated));
+                  return nextRated;
+              });
+              setPendingConfirm(null);
           };
 
           const getWeakestThemes = () => {
@@ -1746,15 +2069,20 @@
                               const pvLine = formatPV(plies[i].fenBefore, beforeEval.pv || beforeEval.bestMove);
                               const autoThemes = i > 56 ? ['endgame'] : [];
 
+                             const playedSanFr = toFrenchSAN(plies[i].moveSan);
                               newBlunders.push({
                                   id: puzId,
+                                  gameKey: getGameKey(g),
+                                  gameHeader: `[${cadenceLabel}] vs ${oppName} (${oppRating})`,
+                                  playedUci: plies[i].moveUci,
+                                  playedSan: playedSanFr,
                                   elo: userRating,
                                   fen: plies[i - 1].fenBefore,
                                   moves: [plies[i - 1].moveUci, beforeEval.bestMove],
                                   color: userColor,
                                   themes: autoThemes,
                                   mastered: false,
-                                  explanation: `[${cadenceLabel}] Vs ${oppName} (${oppRating}) | -${(drop / 100).toFixed(1)} pts\nJoué : ${plies[i].moveSan} — Meilleur : ${bestSan} (${pvLine})`
+                                  explanation: `[${cadenceLabel}] vs ${oppName} (${oppRating}) | -${(drop / 100).toFixed(1)} pts\nJoué : ${playedSanFr} — Meilleur : ${bestSan} (${pvLine})`
                               });
                               gameBlundersCount++;
                           }
@@ -1873,9 +2201,11 @@
               }
           };
 
-          // Synchronise en continu la série de gaffes en cours avec toutes les gaffes non maîtrisées
+          // Synchronise et compacte la file de gaffes pour que les carrés complétés soient toujours à la suite (1, 2, 3...)
           useEffect(() => {
               if (!chessComSession || chessComSession.status !== 'playing') return;
+              if (view === 'playing' && gameMode === 'chesscom') return;
+
               const puzzles = [...(chessComSession.puzzles || [])];
               const results = [...(chessComSession.results || [])];
               while (results.length < puzzles.length) results.push(null);
@@ -1891,51 +2221,82 @@
               }
 
               const existingIds = new Set(puzzles.map(p => p.id));
-              const missing = chessComPuzzles.filter(p => !p.mastered && !existingIds.has(p.id));
+              const missing = interleaveChessComBlunders(
+                  chessComPuzzles.filter(p => !p.mastered && !existingIds.has(p.id)),
+                  `add_${puzzles.length}`
+              );
               if (missing.length > 0) {
                   puzzles.push(...missing);
                   results.push(...Array(missing.length).fill(null));
                   changed = true;
               }
 
-              if (changed) {
-                  saveChessComSession({ ...chessComSession, puzzles, results });
+              let seenNull = false;
+              let hasGap = false;
+              for (let i = 0; i < results.length; i++) {
+                  if (results[i] === null) seenNull = true;
+                  else if (seenNull) { hasGap = true; break; }
               }
-          }, [chessComPuzzles, chessComSession]);
+
+              if (changed || hasGap) {
+                  const compacted = compactChessComQueue(puzzles, results);
+                  if (compacted.firstOpenIdx >= compacted.puzzles.length) {
+                      saveChessComSession(null);
+                  } else {
+                      saveChessComSession({
+                          ...chessComSession,
+                          puzzles: compacted.puzzles,
+                          results: compacted.results,
+                          currentIndex: compacted.firstOpenIdx
+                      });
+                  }
+              }
+          }, [chessComPuzzles, chessComSession, view, gameMode]);
 
           const startChessComSession = (onlyUnmastered = true) => {
               const source = onlyUnmastered ? chessComPuzzles.filter(p => !p.mastered) : chessComPuzzles;
               const list = source.length > 0 ? source : chessComPuzzles;
               if (list.length === 0) return;
-              const shuffled = (onlyUnmastered && source.length > 0)
-                  ? shuffleArray(source, Date.now().toString())
-                  : shuffleArray(list, Date.now().toString()).slice(0, 15);
+              const interleaved = interleaveChessComBlunders(list, Date.now().toString());
+              const selected = (onlyUnmastered && source.length > 0)
+                  ? interleaved
+                  : interleaved.slice(0, 15);
               const sess = {
                   status: 'playing',
-                  puzzles: shuffled,
-                  results: Array(shuffled.length).fill(null),
+                  puzzles: selected,
+                  results: Array(selected.length).fill(null),
                   currentIndex: 0
               };
               clearLastEloDelta();
               saveChessComSession(sess);
-              setDailyPuzzles(shuffled);
+              setDailyPuzzles(selected);
               setGlobalTime(0);
               setView('playing');
-              initPuzzle(0, shuffled);
+              initPuzzle(0, selected);
           };
 
           const resumeChessComSession = () => {
               if (!chessComSession || !chessComSession.puzzles?.length) return;
-              let idx = Math.min(chessComSession.currentIndex || 0, chessComSession.puzzles.length - 1);
-              if (chessComSession.results?.[idx] === 'solved') {
-                  const nextOpen = chessComSession.results.findIndex((r, i) => i >= idx && r === null);
-                  if (nextOpen !== -1) idx = nextOpen;
+              const compacted = compactChessComQueue(
+                  chessComSession.puzzles,
+                  chessComSession.results || []
+              );
+              if (compacted.firstOpenIdx >= compacted.puzzles.length) {
+                  saveChessComSession(null);
+                  return;
               }
+              const updatedSess = {
+                  ...chessComSession,
+                  puzzles: compacted.puzzles,
+                  results: compacted.results,
+                  currentIndex: compacted.firstOpenIdx
+              };
+              saveChessComSession(updatedSess);
               clearLastEloDelta();
-              setDailyPuzzles(chessComSession.puzzles);
+              setDailyPuzzles(compacted.puzzles);
               setGlobalTime(0);
               setView('playing');
-              initPuzzle(idx, chessComSession.puzzles);
+              initPuzzle(compacted.firstOpenIdx, compacted.puzzles);
           };
 
           // INITIALISATION DE FIREBASE ET STOCKFISH
@@ -1992,10 +2353,15 @@
 
                                 const pvMatch = line.match(/ pv (.*)/);
                                 let pvStr = '';
+                                let bestUci = '';
+                                let bestSan = '';
                                 if (pvMatch) {
-                                    pvStr = formatPV(currentFenRef.current, pvMatch[1]);
+                                    const rawPv = pvMatch[1].trim();
+                                    bestUci = rawPv.split(/\s+/)[0] || '';
+                                    pvStr = formatPV(currentFenRef.current, rawPv);
+                                    bestSan = formatBestMoveSAN(currentFenRef.current, bestUci);
                                 }
-                                setAnalysis({ eval: scoreStr, pv: pvStr });
+                                setAnalysis({ eval: scoreStr, pv: pvStr, bestUci, bestSan });
                             }
                         }
                     };
@@ -2254,7 +2620,7 @@
               if (isPracticeMode || gameMode !== 'daily') return;
               
               setHistory(prevHistory => {
-                  const hKey = getHistoryKey(selectedDate, selectedElo);
+                  const hKey = getHistoryKey(selectedDate);
                   const newHistory = { 
                       ...prevHistory, 
                       [hKey]: { 
@@ -2262,7 +2628,8 @@
                           times: newTimes, 
                           officialTimes: newTimes, 
                           remainingTime: timeRemaining,
-                          timestamp: Date.now() 
+                          timestamp: Date.now(),
+						  puzzleDate: selectedDate				  
                       } 
                   };
                   localStorage.setItem('chessDaily_history_elo', JSON.stringify(newHistory));
@@ -2282,11 +2649,12 @@
               }
           };
 
-          const handleTimeOut = () => {
-            setIsPaused(true);
-            setPuzzleState('failed');
-			const failedActivePuz = dailyPuzzles[currentPuzzleIdx];
-            recordThemeOutcome(failedActivePuz, false);
+         const handleTimeOut = () => {
+			setIsPaused(true);
+			if (gameMode === 'rush') { finishRush(rushState.score); return; }
+			setPuzzleState('failed');
+			const failedActivePuz = gameMode === 'woodpecker' ? woodpeckerPuzzles[currentPuzzleIdx] : dailyPuzzles[currentPuzzleIdx];
+			recordThemeOutcome(failedActivePuz, false);
             if (gameMode === 'rated' || (gameMode === 'routine' && routineSession?.phase === 2)) {
                 updateTacticalElo(failedActivePuz, false);
             }
@@ -2651,7 +3019,7 @@
             setPuzzleState('failed');
             recordDailyActivity(1);
 
-            const failedActivePuz = dailyPuzzles[currentPuzzleIdx];
+            const failedActivePuz = gameMode === 'woodpecker' ? woodpeckerPuzzles[currentPuzzleIdx] : dailyPuzzles[currentPuzzleIdx];
             recordThemeOutcome(failedActivePuz, false);
 
             if (shouldUpdateElo()) {
@@ -2897,7 +3265,7 @@
 
             const alg = posToAlgebraic(r, c);
             const piece = game.get(alg);
-            const activePuz = gameMode === 'woodpecker' ? woodpeckerPuzzles[currentPuzzleIdx] : dailyPuzzles[currentPuzzleIdx];
+            const activePuz = gameMode === 'woodpecker' ? woodpeckerPuzzles[currentPuzzleIdx] : gameMode === 'woodpecker' ? woodpeckerPuzzles[currentPuzzleIdx] : dailyPuzzles[currentPuzzleIdx];
             const currentPuzzleColor = activePuz?.color;
 
             const isPlayerPiece = isAnalysisActive
@@ -2984,7 +3352,7 @@
             setPuzzleState(status);
             if (status === 'solved') recordDailyActivity(1);
 
-            const activePuz = dailyPuzzles[currentPuzzleIdx];
+            const activePuz = gameMode === 'woodpecker' ? woodpeckerPuzzles[currentPuzzleIdx] : dailyPuzzles[currentPuzzleIdx];
             if (status === 'solved') {
                 recordThemeOutcome(activePuz, true);
                 if (shouldUpdateElo()) {
@@ -3287,7 +3655,7 @@
             if (goToHome) setView('home');
             else setView('summary');
 
-            const hKey = getHistoryKey(selectedDate, selectedElo);
+            const hKey = getHistoryKey(selectedDate);
             const oldHistoryDay = history[hKey];
             
             // Si forcedTimes est fourni par le timeout, on l'utilise. Sinon on prend le state habituel.
@@ -3297,7 +3665,7 @@
                 saveDailyProgress(mergedTimes, forcedTimes ? 0 : globalTime); 
             } else {
                 const officialTimes = oldHistoryDay ? (oldHistoryDay.officialTimes || oldHistoryDay.times) : mergedTimes;
-                const newHistory = { ...history, [hKey]: { times: mergedTimes, officialTimes: officialTimes, remainingTime: oldHistoryDay ? oldHistoryDay.remainingTime : 300, timestamp: Date.now() } };
+                const newHistory = { ...history, [hKey]: { times: mergedTimes, officialTimes: officialTimes, remainingTime: oldHistoryDay ? oldHistoryDay.remainingTime : 300, timestamp: Date.now(), puzzleDate: selectedDate} };
                 setHistory(newHistory);
                 localStorage.setItem('chessDaily_history_elo', JSON.stringify(newHistory));
             }
@@ -3477,6 +3845,31 @@
                                       <div className="w-5 h-5 rounded-full bg-white shadow-sm" />
                                   </div>
                               </button>
+							  
+							  {/* Installation PWA 100 % hors-ligne */}
+                              <div className="p-3.5 rounded-xl border border-slate-800 bg-slate-950/70 flex items-center justify-between gap-3">
+                                  <div className="min-w-0">
+                                      <div className="text-xs font-bold text-slate-100">
+                                          {isPwaInstalled ? "Application installée" : "Mode App hors-ligne (PWA)"}
+                                      </div>
+                                      <div className="text-[11px] text-slate-400 leading-snug mt-0.5">
+                                          {isPwaInstalled
+                                              ? "Jouable sans connexion (Stockfish, pièces & base locale)."
+                                              : (deferredPwaPrompt
+                                                  ? "Installez TAC-TIC Chess sur votre écran d'accueil."
+                                                  : "Sur iPhone/Safari : Partager → Sur l'écran d'accueil.")}
+                                      </div>
+                                  </div>
+                                  {deferredPwaPrompt && !isPwaInstalled && (
+                                      <button
+                                          type="button"
+                                          onClick={handleInstallPwa}
+                                          className="px-3 py-2 rounded-xl bg-amber-500 hover:bg-amber-400 text-slate-950 font-bold text-xs transition shrink-0"
+                                      >
+                                          Installer
+                                      </button>
+                                  )}
+                              </div>
 
                               {/* Audio & Haptique */}
                               <div className="grid grid-cols-2 gap-2.5">
@@ -3551,6 +3944,107 @@
                                   </button>
                               </div>
                           </div>
+                      </div>
+                  </div>
+              );
+          };
+		  
+		  const renderMilestoneModal = () => {
+              if (!milestoneModal) return null;
+              const floorGoal = Math.min(3200, Math.max(minTargetElo, milestoneModal.newElo + 25));
+              const currentDraft = parseInt(milestoneNextInput, 10) || milestoneModal.suggestedGoal;
+
+              const adjustDraft = (delta) => {
+                  const nextVal = Math.min(3200, Math.max(floorGoal, currentDraft + delta));
+                  setMilestoneNextInput(String(nextVal));
+              };
+
+              const confirmMilestone = () => {
+                  const parsed = parseInt(milestoneNextInput, 10);
+                  const finalGoal = (!isNaN(parsed) && parsed >= floorGoal && parsed <= 3200)
+                      ? parsed
+                      : Math.max(floorGoal, milestoneModal.suggestedGoal);
+                  updateTargetElo(finalGoal, floorGoal);
+                  setMilestoneModal(null);
+              };
+
+              return (
+                  <div className="fixed inset-0 bg-slate-950/85 flex items-center justify-center z-[260] p-4 backdrop-blur-sm animate-view-fade">
+                      <div className="bg-slate-900 p-6 rounded-2xl w-full max-w-md border border-amber-500/50 shadow-2xl space-y-5 text-center">
+                          <div className="w-14 h-14 mx-auto rounded-2xl bg-amber-500/15 border border-amber-500/40 flex items-center justify-center text-amber-400">
+                              <IconTrophy size={28} />
+                          </div>
+
+                          <div className="space-y-1.5">
+                              <span className="text-[11px] font-semibold uppercase tracking-wider text-amber-400 block">
+                                  Objectif atteint
+                              </span>
+                              <h2 className="text-2xl font-extrabold text-slate-100">
+                                  Cap des {milestoneModal.reachedGoal} Elo franchi !
+                              </h2>
+                              <p className="text-xs text-slate-400 leading-relaxed">
+                                  Bravo ! Votre régularité tactique vous porte désormais à <strong className="font-mono text-amber-400">{milestoneModal.newElo} Elo</strong> (+{milestoneModal.delta}).
+                              </p>
+                          </div>
+
+                          <div className="grid grid-cols-3 gap-2.5 text-center">
+                              <div className="bg-slate-950/70 p-3 rounded-xl border border-slate-800">
+                                  <span className="text-[10px] uppercase text-slate-500 font-semibold block">Nouvel Elo</span>
+                                  <span className="text-lg font-mono font-bold text-amber-400">{milestoneModal.newElo}</span>
+                              </div>
+                              <div className="bg-slate-950/70 p-3 rounded-xl border border-slate-800">
+                                  <span className="text-[10px] uppercase text-slate-500 font-semibold block">Total OK</span>
+                                  <span className="text-lg font-mono font-bold text-emerald-400">{globalStats.ok || ratedState.solved || 0}</span>
+                              </div>
+                              <div className="bg-slate-950/70 p-3 rounded-xl border border-slate-800">
+                                  <span className="text-[10px] uppercase text-slate-500 font-semibold block">Meilleur Elo</span>
+                                  <span className="text-lg font-mono font-bold text-slate-100">
+                                      {Math.max(globalStats.bestEloSolved || 0, ratedState.peakElo || milestoneModal.newElo)}
+                                  </span>
+                              </div>
+                          </div>
+
+                          <div className="bg-slate-950/70 p-4 rounded-xl border border-slate-800 space-y-2.5 text-left">
+                              <div className="flex items-center justify-between">
+                                  <span className="text-xs font-semibold text-slate-200">Prochain objectif Elo</span>
+                                  <span className="text-[10px] font-mono text-amber-400">Palier {activeTier.label}</span>
+                              </div>
+                              <div className="flex items-center gap-2">
+                                  <button
+                                      type="button"
+                                      disabled={currentDraft <= floorGoal}
+                                      onClick={() => adjustDraft(-50)}
+                                      className="w-10 h-10 rounded-xl bg-slate-900 hover:bg-slate-800 disabled:opacity-35 border border-slate-800 font-mono font-bold text-base text-slate-200 transition"
+                                  >
+                                      -
+                                  </button>
+                                  <input
+                                      type="number"
+                                      min={floorGoal}
+                                      max="3200"
+                                      step="50"
+                                      value={milestoneNextInput}
+                                      onChange={e => setMilestoneNextInput(e.target.value)}
+                                      className="flex-1 h-10 text-center rounded-xl bg-slate-900 border border-slate-700 focus:border-amber-500 font-mono font-bold text-lg text-amber-400 outline-none"
+                                  />
+                                  <button
+                                      type="button"
+                                      disabled={currentDraft >= 3200}
+                                      onClick={() => adjustDraft(50)}
+                                      className="w-10 h-10 rounded-xl bg-slate-900 hover:bg-slate-800 disabled:opacity-35 border border-slate-800 font-mono font-bold text-base text-slate-200 transition"
+                                  >
+                                      +
+                                  </button>
+                              </div>
+                          </div>
+
+                          <button
+                              type="button"
+                              onClick={confirmMilestone}
+                              className="w-full py-3.5 bg-amber-500 hover:bg-amber-400 text-slate-950 rounded-xl font-bold text-sm transition"
+                          >
+                              Activer l'objectif {parseInt(milestoneNextInput, 10) || milestoneModal.suggestedGoal} Elo
+                          </button>
                       </div>
                   </div>
               );
@@ -3919,7 +4413,7 @@
                           <div className="flex justify-between items-center">
                               <div>
                                   <span className="text-[11px] font-semibold uppercase tracking-wider text-amber-400">Profil tactique</span>
-                                  <h3 className="text-base font-bold text-slate-100 mt-0.5">Radar des thèmes Lichess</h3>
+                                  <h3 className="text-base font-bold text-slate-100 mt-0.5">Forces & Fablesses</h3>
                               </div>
                               <span className="text-xs font-mono text-slate-500">{n} / 3 thèmes</span>
                           </div>
@@ -3961,7 +4455,7 @@
                       <div className="flex items-start justify-between gap-2 px-1 sm:px-0">
                           <div>
                               <span className="text-[11px] font-semibold uppercase tracking-wider text-amber-400">Profil tactique</span>
-                              <h3 className="text-base font-bold text-slate-100 mt-0.5">Radar des thèmes Lichess</h3>
+                              <h3 className="text-base font-bold text-slate-100 mt-0.5">Forces & Fablesses</h3>
                           </div>
                           <span className="text-xs font-mono text-slate-500 shrink-0">{n} pointes actives</span>
                       </div>
@@ -4170,7 +4664,7 @@
                   },
 				  {
                       key: 'daily',
-                      title: 'Classique 5 minutes',
+                      title: 'Défi 5 minutes',
                       ranked: true,
                       desc: '5 problèmes quotidiens calibrés autour de votre Elo',
                       Icon: IconCalendar,
@@ -4446,15 +4940,15 @@
                                       )}
                                   </div>
 
-                                  {/* Colonne droite : Classique 5 Minutes & Gaffes Chess.com */}
+                                  {/* Colonne droite : Défi 5 Minutes & Gaffes Chess.com */}
                                   <div className="lg:col-span-5 space-y-5">
-                                      {/* Carte 1 : Classique 5 Minutes */}
+                                      {/* Carte 1 : Défi 5 Minutes */}
                                       <div className="bg-slate-900/80 border border-slate-800 rounded-2xl p-5 space-y-4">
                                           <div className="flex justify-between items-start gap-2">
                                               <div>
                                                   <span className="text-[11px] font-semibold uppercase tracking-wider text-amber-400">Rendez-vous quotidien</span>
                                                   <h2 className="text-lg font-bold text-slate-100 mt-0.5">
-                                                      Classique 5 minutes <span className="text-slate-500 font-normal mx-1">|</span> <span className="text-amber-400">Classé</span>
+                                                      Défi 5 minutes <span className="text-slate-500 font-normal mx-1">|</span> <span className="text-amber-400">Classé</span>
                                                   </h2>
                                               </div>
                                               <span className="text-xs font-mono text-slate-400 shrink-0">~{dayTargetElo} Elo</span>
@@ -4954,7 +5448,7 @@
                                                   <div>
                                                       <span className="text-[11px] font-semibold uppercase tracking-wider text-amber-400">Rendez-vous quotidien</span>
                                                       <h2 className="text-xl font-bold text-slate-100 mt-0.5">
-                                                          Classique 5 minutes <span className="text-slate-500 font-normal mx-1">|</span> <span className="text-amber-400">Classé</span>
+                                                          Défi 5 minutes <span className="text-slate-500 font-normal mx-1">|</span> <span className="text-amber-400">Classé</span>
                                                       </h2>
                                                   </div>
                                                   <span className="text-xs font-mono text-slate-400 shrink-0">~{dayTargetElo} Elo</span>
@@ -5301,7 +5795,7 @@
                               const ccMastered = chessComPuzzles.filter(p => p.mastered).length;
                               const ccRate = ccTotal > 0 ? Math.round((ccMastered / ccTotal) * 100) : 0;
 
-                              // 2. Statistiques du mode Classique 5 minutes
+                              // 2. Statistiques du mode Classique 5 minutes (dédoublonnées par date du problème)
                               let classicTotal = 0;
                               let classicOk = 0;
                               let classicKo = 0;
@@ -5309,13 +5803,25 @@
                               let classicPerfect = 0;
                               let okTimeSum = 0;
                               let okTimeCount = 0;
-                              const recentClassicDays = [];
 
+                              const uniqueClassicByDate = new Map();
                               Object.entries(history || {}).forEach(([hKey, entry]) => {
                                   if (!entry) return;
+                                  const datePart = entry.puzzleDate || hKey.split('_')[0];
+                                  if (!datePart) return;
+                                  const prev = uniqueClassicByDate.get(datePart);
+                                  // Priorise la clé _perso ou l'entrée la plus récente pour éviter tout doublon de date
+                                  if (!prev || hKey.endsWith('_perso') || (entry.timestamp || 0) > (prev.entry.timestamp || 0)) {
+                                      uniqueClassicByDate.set(datePart, { hKey, entry });
+                                  }
+                              });
+
+                              const recentClassicDays = [];
+                              uniqueClassicByDate.forEach(({ hKey, entry }, datePart) => {
                                   const arr = entry.officialTimes || entry.times || [];
                                   if (!Array.isArray(arr) || arr.length === 0) return;
-                                  const played = arr.filter(t => t !== null && t !== undefined && t !== '');
+                                  // Ignore 'NA_0' (problèmes non atteints si le chrono de 5 min a expiré avant)
+                                  const played = arr.filter(t => t !== null && t !== undefined && t !== '' && t !== 'NA_0');
                                   if (played.length === 0) return;
 
                                   const okItems = played.filter(t => !isFailedScore(t));
@@ -5332,21 +5838,23 @@
                                       }
                                   });
 
-                                  if (arr.length === 5 && played.length === 5) {
+                                  const allSlotsFilled = arr.length === 5 && arr.every(t => t !== null && t !== undefined && t !== '');
+                                  if (allSlotsFilled) {
                                       classicSessions += 1;
                                       if (okItems.length === 5) classicPerfect += 1;
                                   }
 
-                                  const datePart = hKey.split('_')[0];
                                   recentClassicDays.push({
                                       key: hKey,
                                       date: datePart,
+                                      dateLabel: formatProblemDateLabel(datePart),
                                       times: arr.slice(0, 5),
                                       okCount: okItems.length,
-                                      playedCount: played.length
+                                      playedCount: allSlotsFilled ? 5 : played.length
                                   });
                               });
 
+                              // Tri strict par date du jour du problème (et non par date de résolution)
                               recentClassicDays.sort((a, b) => b.date.localeCompare(a.date));
                               const classicSuccessRate = classicTotal > 0 ? Math.round((classicOk / classicTotal) * 100) : 0;
                               const classicAvgSec = okTimeCount > 0 ? Math.round(okTimeSum / okTimeCount) : null;
@@ -5390,8 +5898,97 @@
                                           <ThemeRadarChart />
                                       </div>
 
-                                      {/* Colonne droite : Bilan Global (tous modes) + Mode Classique 5 minutes */}
+                                      {/* Colonne droite : Bilan Global (tous modes) + Mode Défi 5 minutes */}
                                       <div className="lg:col-span-6 space-y-6">
+										  {/* Conseil du coach automatisé */}
+                                          {(() => {
+                                              const unmasteredCC = ccTotal - ccMastered;
+                                              const comfortData = globalStats.diff?.comfort || { ok: 0, total: 0 };
+                                              const comfortPct = comfortData.total > 0 ? Math.round((comfortData.ok / comfortData.total) * 100) : 100;
+                                              const challengeData = globalStats.diff?.challenge || { ok: 0, total: 0 };
+                                              const challengePct = challengeData.total > 0 ? Math.round((challengeData.ok / challengeData.total) * 100) : 100;
+
+                                              const weakCandidates = Object.entries(themeStats)
+                                                  .filter(([k, v]) => THEME_LABELS[k] && v.total >= 3)
+                                                  .sort((a, b) => (a[1].solved / a[1].total) - (b[1].solved / b[1].total));
+                                              const topWeak = weakCandidates[0];
+                                              const topWeakPct = topWeak ? Math.round((topWeak[1].solved / topWeak[1].total) * 100) : 100;
+
+                                              let coachBadge = "Analyse du profil";
+                                              let coachTitle = "Calibrage en cours";
+                                              let coachText = `Complétez encore quelques exercices pour débloquer un diagnostic sur mesure vers votre objectif ${targetElo} Elo.`;
+                                              let coachBtnLabel = "Lancer la Routine du jour";
+                                              let coachAction = () => { setGameMode('routine'); startGuidedRoutine(); };
+
+                                              if (unmasteredCC >= 3) {
+                                                  coachBadge = "Priorité n°1 · Vos parties";
+                                                  coachTitle = `${unmasteredCC} gaffes personnelles à corriger`;
+                                                  coachText = "Éliminer les erreurs commises dans vos propres parties Chess.com est le chemin le plus direct pour gagner des points Elo durables.";
+                                                  coachBtnLabel = `Corriger mes gaffes (${unmasteredCC})`;
+                                                  coachAction = () => { setGameMode('chesscom'); startChessComSession(true); };
+                                              } else if (globalStats.okTimeCount >= 4 && globalStats.koTimeCount >= 4 && avgOkSec !== null && avgKoSec !== null && avgKoSec < avgOkSec * 0.75) {
+                                                  coachBadge = "Gestion du temps";
+                                                  coachTitle = "Attention aux coups impulsifs";
+                                                  coachText = `Vous jouez vos erreurs en ${formatTime(avgKoSec)} en moyenne contre ${formatTime(avgOkSec)} sur vos réussites. Vérifiez toujours la réponse forcée adverse avant de valider.`;
+                                                  coachBtnLabel = "Travailler le calcul profond";
+                                                  coachAction = () => { setGameMode('routine'); startGuidedRoutine(); };
+                                              } else if (comfortData.total >= 5 && comfortPct < 80) {
+                                                  coachBadge = "Régularité tactique";
+                                                  coachTitle = `Sécuriser les problèmes simples (${comfortPct}%)`;
+                                                  coachText = "Vous laissez échapper des tactiques nettement sous votre Elo (< Elo - 150). Viser 85%+ sur cette tranche stabilisera immédiatement votre classement.";
+                                                  coachBtnLabel = "Consolider mes points faibles";
+                                                  coachAction = () => { setSelectedThemeKey('weak'); setGameMode('themes'); startThemeSession('weak'); };
+                                              } else if (topWeak && topWeakPct < 60) {
+                                                  const wKey = topWeak[0];
+                                                  const wLabel = THEME_LABELS[wKey].label;
+                                                  coachBadge = "Point faible détecté";
+                                                  coachTitle = `Renforcer le motif « ${wLabel} » (${topWeakPct}%)`;
+                                                  coachText = `Avec ${topWeak[1].solved}/${topWeak[1].total} réussis, ce thème tire votre radar vers le bas. Une série ciblée de 10 positions va automatiser le schéma.`;
+                                                  coachBtnLabel = `S'entraîner sur : ${wLabel}`;
+                                                  coachAction = () => { setSelectedThemeKey(wKey); setGameMode('themes'); startThemeSession(wKey); };
+                                              } else if (challengeData.total >= 5 && challengePct < 40) {
+                                                  coachBadge = `Cap ${targetElo} Elo`;
+                                                  coachTitle = `Franchir le plafond Défi (${challengePct}%)`;
+                                                  coachText = `Vos bases sont solides, mais les positions à +150 Elo résistent encore. Entraînez-vous sans chrono sur le Pack Palier ${targetElo}.`;
+                                                  coachBtnLabel = `Lancer le Pack Palier ${targetElo}`;
+                                                  coachAction = () => { setSelectedThemeKey('palier2000'); setGameMode('themes'); startThemeSession('palier2000'); };
+                                              } else if (gTotal >= 10) {
+                                                  coachBadge = "Dynamique positive";
+                                                  coachTitle = `En route vers ${targetElo} Elo`;
+                                                  coachText = `Votre équilibre vitesse / précision (${gRate}% de réussite globale) est sain. Poursuivez avec le Pack Palier ${targetElo} pour accélérer votre progression.`;
+                                                  coachBtnLabel = `Lancer le Pack Palier ${targetElo}`;
+                                                  coachAction = () => { setSelectedThemeKey('palier2000'); setGameMode('themes'); startThemeSession('palier2000'); };
+                                              }
+
+                                              return (
+                                                  <div className="bg-slate-900/80 border border-amber-500/40 rounded-2xl p-5 sm:p-6 space-y-3.5">
+                                                      <div className="flex items-start justify-between gap-3">
+                                                          <div>
+                                                              <span className="text-[11px] font-semibold uppercase tracking-wider text-amber-400">
+                                                                  Conseil du coach · {coachBadge}
+                                                              </span>
+                                                              <h3 className="text-base sm:text-lg font-bold text-slate-100 mt-0.5">
+                                                                  {coachTitle}
+                                                              </h3>
+                                                          </div>
+                                                          <div className="w-9 h-9 rounded-xl bg-amber-500/15 border border-amber-500/30 flex items-center justify-center text-amber-400 shrink-0">
+                                                              <IconTarget size={18} />
+                                                          </div>
+                                                      </div>
+                                                      <p className="text-xs text-slate-300 leading-relaxed">
+                                                          {coachText}
+                                                      </p>
+                                                      <button
+                                                          type="button"
+                                                          onClick={coachAction}
+                                                          className="w-full py-2.5 px-4 bg-amber-500 hover:bg-amber-400 text-slate-950 rounded-xl font-bold text-xs sm:text-sm transition flex items-center justify-center gap-2"
+                                                      >
+                                                          <IconPlay size={15} />
+                                                          <span>{coachBtnLabel}</span>
+                                                      </button>
+                                                  </div>
+                                              );
+                                          })()}
                                           {/* Carte 1 : Bilan Global Tous Modes Confondus */}
                                           <div className="bg-slate-900/80 border border-slate-800 rounded-2xl p-5 sm:p-6 space-y-5">
                                               <div className="flex items-start justify-between gap-2">
@@ -5489,12 +6086,12 @@
                                               </div>
                                           </div>
 
-                                          {/* Carte 2 : Suivi des problèmes du mode Classique 5 minutes */}
+                                          {/* Carte 2 : Suivi des problèmes du mode Défi 5 minutes */}
                                           <div className="bg-slate-900/80 border border-slate-800 rounded-2xl p-5 sm:p-6 space-y-5">
                                               <div className="flex items-start justify-between gap-2">
                                                   <div>
-                                                      <span className="text-[11px] font-semibold uppercase tracking-wider text-amber-400">Bilan quotidien</span>
-                                                      <h2 className="text-xl font-bold text-slate-100 mt-0.5">Mode Classique 5 minutes</h2>
+                                                      <span className="text-[11px] font-semibold uppercase tracking-wider text-amber-400">Bilan Global</span>
+                                                      <h2 className="text-xl font-bold text-slate-100 mt-0.5">Mode Défi 5 minutes</h2>
                                                   </div>
                                                   <span className="text-xs font-mono text-slate-400 shrink-0">
                                                       {classicSessions} session{classicSessions > 1 ? 's' : ''}
@@ -5544,13 +6141,13 @@
                                                   </div>
                                                   {recentClassicDays.length === 0 ? (
                                                       <p className="text-xs text-slate-400 bg-slate-950/60 p-3.5 rounded-xl border border-slate-800">
-                                                          Jouez une série Classique 5 minutes pour voir apparaître votre historique OK / KO.
+                                                          Jouez une série Défi 5 minutes pour voir apparaître votre historique OK / KO.
                                                       </p>
                                                   ) : (
                                                       <div className="space-y-2">
                                                           {recentClassicDays.slice(0, 5).map(day => (
                                                               <div key={day.key} className="flex items-center justify-between gap-3 bg-slate-950/60 px-3 py-2 rounded-xl border border-slate-800">
-                                                                  <span className="font-mono text-xs text-slate-300">{day.date}</span>
+                                                                  <span className="font-mono text-xs text-slate-300">{day.dateLabel}</span>
                                                                   <div className="flex items-center gap-1">
                                                                       {day.times.map((t, i) => {
                                                                           const isKo = isFailedScore(t);
@@ -5578,10 +6175,85 @@
                                                   )}
                                               </div>
                                           </div>
+
+                                          {/* Bouton manuel de remise à zéro des statistiques */}
+                                          <button
+                                              type="button"
+                                              onClick={() => {
+                                                  if (pendingConfirm !== 'reset_all_stats') {
+                                                      setPendingConfirm('reset_all_stats');
+                                                      return;
+                                                  }
+                                                  const emptyGlobal = {
+                                                      total: 0, ok: 0, ko: 0,
+                                                      okTimeSum: 0, okTimeCount: 0, koTimeSum: 0, koTimeCount: 0,
+                                                      bestEloSolved: 0, byMode: {},
+                                                      diff: {
+                                                          comfort: { ok: 0, total: 0 },
+                                                          level: { ok: 0, total: 0 },
+                                                          challenge: { ok: 0, total: 0 }
+                                                      }
+                                                  };
+                                                  setGlobalStats(emptyGlobal);
+                                                  localStorage.setItem('tactic_global_stats', JSON.stringify(emptyGlobal));
+                                                  setThemeStats({});
+                                                  localStorage.removeItem('tactic_theme_stats');
+                                                  setHistory({});
+                                                  localStorage.removeItem('chessDaily_history_elo');
+                                                  setDailySets({});
+                                                  localStorage.removeItem('tactic_daily_sets');
+                                                  if (typeof setPotdHistory === 'function') setPotdHistory({});
+                                                  localStorage.removeItem('tactic_potd_history');
+                                                  setSurvivalHistory({});
+                                                  localStorage.removeItem('chessSurvival_history');
+                                                  setActivityLog({});
+                                                  localStorage.removeItem('tactic_activity_log');
+                                                  saveRoutineSession(null);
+                                                  saveThemesSession(null);
+                                                  saveChessComSession(null);
+                                                  setWoodpeckerState(null);
+                                                  localStorage.removeItem('chessWoodpecker_state');
+                                                  setChessComPuzzles(prev => {
+                                                      const resetCC = (prev || []).map(p => ({ ...p, mastered: false }));
+                                                      localStorage.setItem('tactic_chesscom_puzzles', JSON.stringify(resetCC));
+                                                      return resetCC;
+                                                  });
+                                                  setRatedState(prev => {
+                                                      const curElo = prev.elo || 1900;
+                                                      const nextRated = {
+                                                          ...prev,
+                                                          elo: curElo,
+                                                          peakElo: curElo,
+                                                          played: 0,
+                                                          solved: 0,
+                                                          lastDelta: null,
+                                                          history: [curElo],
+                                                          seenIds: []
+                                                      };
+                                                      localStorage.setItem('tactic_rated_state', JSON.stringify(nextRated));
+                                                      return nextRated;
+                                                  });
+                                                  setPendingConfirm(null);
+                                              }}
+                                              className={`w-full py-3 px-4 rounded-xl font-semibold text-xs border transition flex items-center justify-center gap-2 ${
+                                                  pendingConfirm === 'reset_all_stats'
+                                                      ? 'bg-rose-500/15 border-rose-500/50 text-rose-400'
+                                                      : 'bg-slate-900/80 hover:bg-slate-900 border-slate-800 text-slate-400 hover:text-rose-400'
+                                              }`}
+                                          >
+                                              <IconRefresh size={14} />
+                                              <span>
+                                                  {pendingConfirm === 'reset_all_stats'
+                                                      ? 'Confirmer la remise à zéro des statistiques ?'
+                                                      : 'Réinitialiser toutes mes statistiques'}
+                                              </span>
+                                          </button>
                                       </div>
                                   </div>
                               );
                           })()}
+
+                          {/* ==================== ONGLET 4 : PROFIL ==================== */}
 
                           {/* ==================== ONGLET 4 : PROFIL ==================== */}
                           {homeTab === 'profile' && (
@@ -5827,7 +6499,7 @@
                                   <IconArrowLeft size={16} /> Retour
                               </button>
                               <div className="text-center">
-                                  <span className="text-[10px] font-semibold uppercase tracking-wider text-amber-400 block">Classique 5 minutes</span>
+                                  <span className="text-[10px] font-semibold uppercase tracking-wider text-amber-400 block">Défi 5 minutes</span>
                                   <h2 className="text-lg font-bold text-slate-100">Classement du {selectedDate}</h2>
                               </div>
                               <div className="w-16 flex justify-end">
@@ -5949,7 +6621,7 @@
                           <div className="w-full max-w-md bg-slate-900/90 border border-slate-800 rounded-2xl p-6 space-y-5 shadow-2xl">
                               <div className="flex items-center justify-between">
                                   <div>
-                                      <span className="text-[11px] font-semibold uppercase tracking-wider text-amber-400">Bilan quotidien</span>
+                                      <span className="text-[11px] font-semibold uppercase tracking-wider text-amber-400">Bilan Global</span>
                                       <h1 className="text-2xl font-bold text-slate-100 mt-0.5">Séance terminée</h1>
                                   </div>
                                   <div className="inline-flex items-center gap-1.5 px-3 py-1 bg-slate-950 border border-slate-800 rounded-full text-xs font-mono text-amber-400">
@@ -6098,7 +6770,7 @@
                   <div className="flex flex-col items-center justify-center p-6 w-full min-h-screen bg-slate-950 text-slate-100">
                       <div className="w-full max-w-md bg-slate-900/90 border border-slate-800 rounded-2xl p-6 space-y-5">
                           <div>
-                              <span className="text-[11px] font-semibold uppercase tracking-wider text-amber-400">Classique 5 min</span>
+                              <span className="text-[11px] font-semibold uppercase tracking-wider text-amber-400">Défi 5min</span>
                               <h2 className="text-2xl font-bold text-slate-100 mt-0.5">Session terminée</h2>
                               <p className="text-xs text-slate-400 mt-1">Elo Tactique : <span className="font-mono font-semibold text-amber-400">{ratedState.elo}</span></p>
                           </div>
@@ -6433,6 +7105,10 @@
               } else if (gameMode === 'survival') {
                   seriesStepLabel = `Survie · ${currentPuzzleIdx + 1}/${survivalPuzzles.length || 100}`;
               }
+			  
+			  const ccBlunderInfo = currentPuzzle.id?.startsWith('cc_')
+                  ? getChessComBlunderDetails(currentPuzzle)
+                  : null;
 
               const progressWidget = showSolutionAboveBoard ? (
                   <div className={`p-3 rounded-xl border space-y-2 animate-view-fade ${puzzleState === 'solved' ? 'bg-emerald-950/25 border-emerald-500/40' : 'bg-rose-950/25 border-rose-500/40'}`}>
@@ -6454,6 +7130,23 @@
                               </span>
                           )}
                       </div>
+					  
+					  {ccBlunderInfo && (
+                          <div className="bg-rose-950/25 border border-rose-500/35 rounded-xl px-3 py-2 flex items-center justify-between gap-2 flex-wrap">
+                              <span className="text-[11px] font-mono text-slate-400 truncate">
+                                  {ccBlunderInfo.gameContext}
+                              </span>
+                              {ccBlunderInfo.playedSan ? (
+                                  <span className="text-xs font-semibold text-rose-400">
+                                      Joué en partie : <strong className="font-mono px-1.5 py-0.5 rounded bg-slate-950/80 border border-rose-500/40 text-rose-300">{ccBlunderInfo.playedSan} ✕</strong> — Trouvez mieux !
+                                  </span>
+                              ) : (
+                                  <span className="text-xs font-semibold text-rose-400">
+                                      Erreur de partie — Trouvez un meilleur coup !
+                                  </span>
+                              )}
+                          </div>
+                      )}
 
                       {solutionMovesText && (
                           <div className="px-2.5 py-1.5 rounded-lg bg-slate-950/70 border border-slate-800 font-mono text-xs sm:text-[13px] font-semibold text-slate-100 leading-relaxed break-words">
@@ -6708,7 +7401,9 @@
                               </div>
 
                               <span className="text-xs font-mono text-slate-400">
-                                  {currentPuzzle.id?.startsWith('cc_') ? 'Partie Chess.com' : `~${currentPuzzle.elo} Elo`}
+                                  {currentPuzzle.id?.startsWith('cc_')
+                                      ? 'Partie Chess.com'
+                                      : (puzzleState === 'playing' ? 'Elo masqué' : `~${completedRef.elo} Elo`)}
                               </span>
                           </div>
 
@@ -6727,6 +7422,159 @@
 
                               <div className="w-full h-full relative">
                                   {renderBoard()}
+
+                                  {/* Surcouche SVG : Flèche de la gaffe jouée en partie, Indice & Flèche Stockfish */}
+                                  {(() => {
+                                      const sqToSvg = (sq) => {
+                                          if (!sq || sq.length < 2) return null;
+                                          const f = sq.charCodeAt(0) - 97;
+                                          const r = parseInt(sq[1], 10) - 1;
+                                          if (f < 0 || f > 7 || isNaN(r) || r < 0 || r > 7) return null;
+                                          const col = isBlackOrientation ? (7 - f) : f;
+                                          const row = isBlackOrientation ? r : (7 - r);
+                                          return { col, row, x: col * 100 + 50, y: row * 100 + 50 };
+                                      };
+
+                                      const buildArrow = (fromPt, toPt) => {
+                                          if (!fromPt || !toPt || (fromPt.x === toPt.x && fromPt.y === toPt.y)) return null;
+                                          const dx = toPt.x - fromPt.x;
+                                          const dy = toPt.y - fromPt.y;
+                                          const len = Math.hypot(dx, dy);
+                                          const ux = dx / len;
+                                          const uy = dy / len;
+                                          const px = -uy;
+                                          const py = ux;
+                                          const sx = fromPt.x + ux * 18;
+                                          const sy = fromPt.y + uy * 18;
+                                          const tx = toPt.x - ux * 6;
+                                          const ty = toPt.y - uy * 6;
+                                          const bx = tx - ux * 36;
+                                          const by = ty - uy * 36;
+                                          const sw = 11;
+                                          const hw = 28;
+                                          return {
+                                              fromPt,
+                                              toPt,
+                                              badgeX: toPt.x - ux * 22 + px * 24,
+                                              badgeY: toPt.y - uy * 22 + py * 24,
+                                              points: [
+                                                  `${(sx + px * sw).toFixed(1)},${(sy + py * sw).toFixed(1)}`,
+                                                  `${(bx + px * sw).toFixed(1)},${(by + py * sw).toFixed(1)}`,
+                                                  `${(bx + px * hw).toFixed(1)},${(by + py * hw).toFixed(1)}`,
+                                                  `${tx.toFixed(1)},${ty.toFixed(1)}`,
+                                                  `${(bx - px * hw).toFixed(1)},${(by - py * hw).toFixed(1)}`,
+                                                  `${(bx - px * sw).toFixed(1)},${(by - py * sw).toFixed(1)}`,
+                                                  `${(sx - px * sw).toFixed(1)},${(sy - py * sw).toFixed(1)}`
+                                              ].join(' ')
+                                          };
+                                      };
+
+                                      const hintPt = (puzzleState === 'playing' && !isAnalysisActive && hintSquare)
+                                          ? sqToSvg(hintSquare)
+                                          : null;
+
+                                      const showBlunderArrow = puzzleState === 'playing'
+                                          && !isAnalysisActive
+                                          && !isAnimating
+                                          && historyIndex === 1
+                                          && ccBlunderInfo?.playedUci
+                                          && ccBlunderInfo.playedUci.length >= 4;
+                                      const blunderArrow = showBlunderArrow
+                                          ? buildArrow(
+                                              sqToSvg(ccBlunderInfo.playedUci.substring(0, 2)),
+                                              sqToSvg(ccBlunderInfo.playedUci.substring(2, 4))
+                                          )
+                                          : null;
+
+                                      const showSfArrow = isAnalysisActive && !isAnimating && analysis.bestUci && analysis.bestUci.length >= 4;
+                                      const sfArrow = showSfArrow
+                                          ? buildArrow(
+                                              sqToSvg(analysis.bestUci.substring(0, 2)),
+                                              sqToSvg(analysis.bestUci.substring(2, 4))
+                                          )
+                                          : null;
+
+                                      if (!hintPt && !blunderArrow && !sfArrow) return null;
+
+                                      return (
+                                          <svg viewBox="0 0 800 800" className="absolute inset-0 w-full h-full pointer-events-none z-20">
+                                              {blunderArrow && (
+                                                  <g>
+                                                      <circle
+                                                          cx={blunderArrow.fromPt.x}
+                                                          cy={blunderArrow.fromPt.y}
+                                                          r="14"
+                                                          fill="rgba(244, 63, 94, 0.35)"
+                                                      />
+                                                      <polygon
+                                                          points={blunderArrow.points}
+                                                          fill="rgba(244, 63, 94, 0.62)"
+                                                          stroke="rgba(136, 19, 55, 0.9)"
+                                                          strokeWidth="3"
+                                                          strokeLinejoin="round"
+                                                      />
+                                                      <circle
+                                                          cx={blunderArrow.badgeX}
+                                                          cy={blunderArrow.badgeY}
+                                                          r="16"
+                                                          fill="#e11d48"
+                                                          stroke="#ffffff"
+                                                          strokeWidth="2.5"
+                                                      />
+                                                      <text
+                                                          x={blunderArrow.badgeX}
+                                                          y={blunderArrow.badgeY + 5}
+                                                          textAnchor="middle"
+                                                          fontSize="16"
+                                                          fontWeight="800"
+                                                          fill="#ffffff"
+                                                      >
+                                                          ✕
+                                                      </text>
+                                                  </g>
+                                              )}
+                                              {hintPt && (
+                                                  <g>
+                                                      <rect
+                                                          x={hintPt.col * 100 + 5}
+                                                          y={hintPt.row * 100 + 5}
+                                                          width="90"
+                                                          height="90"
+                                                          rx="14"
+                                                          fill="rgba(245, 158, 11, 0.24)"
+                                                          stroke="#f59e0b"
+                                                          strokeWidth="7"
+                                                          className="animate-pulse"
+                                                      />
+                                                      <circle
+                                                          cx={hintPt.col * 100 + 82}
+                                                          cy={hintPt.row * 100 + 18}
+                                                          r="11"
+                                                          fill="#f59e0b"
+                                                      />
+                                                  </g>
+                                              )}
+                                              {sfArrow && (
+                                                  <g>
+                                                      <circle
+                                                          cx={sfArrow.fromPt.x}
+                                                          cy={sfArrow.fromPt.y}
+                                                          r="15"
+                                                          fill="rgba(16, 185, 129, 0.45)"
+                                                      />
+                                                      <polygon
+                                                          points={sfArrow.points}
+                                                          fill="rgba(16, 185, 129, 0.82)"
+                                                          stroke="rgba(6, 78, 59, 0.92)"
+                                                          strokeWidth="3"
+                                                          strokeLinejoin="round"
+                                                      />
+                                                  </g>
+                                              )}
+                                          </svg>
+                                      );
+                                  })()}
+
                                   {gameMode === 'routine' && routineSession?.phase === 1 && puzzleState !== 'playing' && (
                                       <div className={`absolute inset-0 pointer-events-none z-20 ring-4 ring-inset ${
                                           puzzleState === 'solved' ? 'ring-emerald-500' : 'ring-rose-500'
@@ -6778,11 +7626,16 @@
                                   ) : (
                                       <div className="flex items-start justify-between gap-2 px-1 animate-view-fade">
                                           <div className="min-w-0 flex-1 space-y-0.5">
-                                              <div className="flex items-center gap-2">
+                                              <div className="flex items-center flex-wrap gap-1.5">
                                                   <span className="text-[10px] uppercase tracking-wider font-semibold text-amber-400">Stockfish 10</span>
                                                   <span className="font-mono font-bold text-xs px-1.5 py-0.5 rounded bg-slate-950 border border-slate-800 text-slate-100">
                                                       {analysis.eval || '...'}
                                                   </span>
+                                                  {analysis.bestSan && (
+                                                      <span className="font-mono font-bold text-xs px-2 py-0.5 rounded bg-emerald-500/15 border border-emerald-500/35 text-emerald-400">
+                                                          Meilleur : {analysis.bestSan}
+                                                      </span>
+                                                  )}
                                               </div>
                                               <div className="font-mono text-xs text-slate-300 leading-relaxed break-words">
                                                   {analysis.pv || 'Calcul de la variante...'}
@@ -6816,9 +7669,22 @@
                                       <button onClick={() => setCalcGuardBypass(true)} className="w-full py-3 bg-slate-900 border border-amber-500/40 text-amber-300 rounded-xl font-semibold text-xs sm:text-sm transition hover:bg-slate-800">
                                           Calcul profond ({(routineSession?.calcGuardSec || activeTier.calcGuardSec) - currentPuzzleTime}s) — Débloquer l'échiquier
                                       </button>
+                                  ) : (gameMode === 'rush' || (gameMode === 'routine' && routineSession?.phase === 1)) ? (
+                                      <button onClick={surrenderPuzzle} disabled={isAnimating} className="w-full py-3 bg-slate-900 hover:bg-rose-950/40 disabled:opacity-40 text-slate-300 hover:text-rose-300 border border-slate-800 hover:border-rose-500/30 rounded-xl font-semibold transition text-sm">
+                                          Passer ce problème
+                                      </button>
+                                  ) : gameMode === 'survival' ? (
+                                      <button onClick={surrenderPuzzle} disabled={isAnimating} className="w-full py-3 bg-slate-900 hover:bg-rose-950/40 disabled:opacity-40 text-slate-300 hover:text-rose-300 border border-slate-800 hover:border-rose-500/30 rounded-xl font-semibold transition text-sm">
+                                          Abandonner la série
+                                      </button>
+                                  ) : !hintUsed ? (
+                                      <button onClick={triggerHint} disabled={isAnimating} className="w-full py-3 bg-slate-900 hover:bg-amber-500/15 disabled:opacity-40 text-amber-400 border border-amber-500/40 hover:border-amber-500 rounded-xl font-semibold transition text-sm flex items-center justify-center gap-2">
+                                          <IconTarget size={16} />
+                                          <span>Indice</span>
+                                      </button>
                                   ) : (
                                       <button onClick={surrenderPuzzle} disabled={isAnimating} className="w-full py-3 bg-slate-900 hover:bg-rose-950/40 disabled:opacity-40 text-slate-300 hover:text-rose-300 border border-slate-800 hover:border-rose-500/30 rounded-xl font-semibold transition text-sm">
-                                          {gameMode === 'rush' || (gameMode === 'routine' && routineSession?.phase === 1) ? "Passer ce problème" : (gameMode === 'survival' ? "Abandonner la série" : "Voir la solution")}
+                                          Voir la solution
                                       </button>
                                   )
                               ) : (
@@ -6847,6 +7713,7 @@
             <div className="min-h-screen bg-slate-950 w-full [overflow-x:clip]">
                 {renderSettingsModal()}
                 {renderOnboardingModal()}
+				{renderMilestoneModal()}
                 <div className="flex-1 min-w-0 relative w-full">
                     {ghostPiece && (
                         <img
@@ -6874,5 +7741,12 @@
         const root = ReactDOM.createRoot(document.getElementById('root'));
         root.render(<App />);
     </script>
+<script>
+    if ('serviceWorker' in navigator && (location.protocol === 'https:' || location.hostname === 'localhost')) {
+        window.addEventListener('load', () => {
+            navigator.serviceWorker.register('./sw.js').catch(() => {});
+        });
+    }
+</script>
 </body>
 </html>
