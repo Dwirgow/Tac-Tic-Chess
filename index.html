@@ -12,9 +12,8 @@
     
     <title>Tac-Tic Chess</title>
 
-    <link rel="icon" type="image/png" href="./icon.png">
-    
-    <link rel="apple-touch-icon" href="./icon.png">
+    <link rel="icon" type="image/png" href="./icon-192.png">
+    <link rel="apple-touch-icon" href="./icon-192.png">
     
     <link rel="manifest" href="./manifest.json">
 
@@ -841,8 +840,16 @@
             return Math.min(3200, Math.max(roundedFloor, snapped));
         };
 
+        const DEFAULT_START_ELO = 1000;
+        const STARTER_ELO_LEVELS = [
+            { elo: 600, label: 'Débutant', desc: 'Règles & mats simples' },
+            { elo: 1000, label: 'Occasionnel', desc: 'Bases tactiques acquises' },
+            { elo: 1400, label: 'Intermédiaire', desc: 'Joueur régulier / club' },
+            { elo: 1800, label: 'Avancé', desc: 'Compétition & calcul' }
+        ];
+
         const computeDefaultTargetElo = (elo) => {
-            const base = Math.max(400, parseInt(elo, 10) || 1900);
+            const base = Math.max(400, parseInt(elo, 10) || DEFAULT_START_ELO);
             return Math.min(3000, Math.max(600, Math.ceil((base + 50) / 50) * 50));
         };
 
@@ -850,7 +857,7 @@
             if (override && override !== 'auto' && TRAINING_TIERS[override]) {
                 return TRAINING_TIERS[override];
             }
-            const val = parseInt(elo, 10) || 1900;
+            const val = parseInt(elo, 10) || DEFAULT_START_ELO;
             if (val < 1200) return TRAINING_TIERS.fondamentaux;
             if (val < 1700) return TRAINING_TIERS.combinaisons;
             return TRAINING_TIERS.expert;
@@ -1093,7 +1100,7 @@
                   }
                   return parsed;
               }
-              const startElo = savedRapid || 1900;
+              const startElo = savedRapid || DEFAULT_START_ELO;
               return {
                   elo: startElo,
                   peakElo: startElo,
@@ -1186,17 +1193,22 @@
           );
           const [onboardingTab, setOnboardingTab] = useState('chesscom');
           const [onboardingManualElo, setOnboardingManualElo] = useState(
-              () => String(ratedState?.elo || 1900)
+              () => String(ratedState?.elo || DEFAULT_START_ELO)
           );
+          const [onboardingEmptyCCUser, setOnboardingEmptyCCUser] = useState('');
           const [onboardingError, setOnboardingError] = useState('');
           const [onboardingLoading, setOnboardingLoading] = useState(false);
-		  
-		  // Objectif Elo personnalisable (toujours un multiple rond de 50) & Palier pédagogique automatique
+
+          const [showRecalibratePanel, setShowRecalibratePanel] = useState(false);
+          const [recalibrateInput, setRecalibrateInput] = useState(() => String(ratedState?.elo || DEFAULT_START_ELO));
+          const [recalibrateNotice, setRecalibrateNotice] = useState('');
+
+          // Objectif Elo personnalisable (toujours un multiple rond de 50) & Palier pédagogique automatique
           const minTargetElo = Math.min(3200, Math.max(500, Math.ceil(((ratedState.elo || 500) + 1) / 50) * 50));
 
           const [targetElo, setTargetElo] = useState(() => {
               const saved = parseInt(localStorage.getItem('tactic_target_elo'), 10);
-              const startElo = ratedState?.elo || 1900;
+              const startElo = ratedState?.elo || DEFAULT_START_ELO;
               const startFloor = Math.min(3200, Math.max(500, Math.ceil((startElo + 1) / 50) * 50));
               const initial = !isNaN(saved) && saved >= startElo && saved <= 3200
                   ? roundTargetElo(saved, startFloor)
@@ -1628,10 +1640,11 @@
           // 2. ÉVOLUTION DE L'ELO PERSONNEL
           const updateTacticalElo = (puzzle, isSolved) => {
               if (!puzzle) return;
-              const puzElo = puzzle.elo || ratedState.elo || 1900;
+              const puzElo = puzzle.elo || ratedState.elo || DEFAULT_START_ELO;
               setRatedState(prev => {
                   const expected = 1 / (1 + Math.pow(10, (puzElo - prev.elo) / 400));
-                  const K = (prev.played || 0) < 15 ? 32 : 20;
+                  const playedCount = prev.played || 0;
+                  const K = (!prev.calibratedFromChessCom && playedCount < 10) ? 64 : (playedCount < 25 ? 32 : 20);
                   let delta = Math.round(K * ((isSolved ? 1 : 0) - expected));
                   if (isSolved && delta < 2) delta = 2;
                   if (!isSolved && delta > -2) delta = -2;
@@ -1640,7 +1653,7 @@
                       ...prev,
                       elo: newElo,
                       peakElo: Math.max(prev.peakElo || newElo, newElo),
-                      played: (prev.played || 0) + 1,
+                      played: playedCount + 1,
                       solved: (prev.solved || 0) + (isSolved ? 1 : 0),
                       lastDelta: delta,
                       history: [...(prev.history || [newElo]).slice(-39), newElo],
@@ -1649,6 +1662,49 @@
                   localStorage.setItem('tactic_rated_state', JSON.stringify(next));
                   return next;
               });
+          };
+
+          const recalibrateUserElo = (rawVal) => {
+              const parsed = parseInt(rawVal, 10);
+              if (isNaN(parsed)) return false;
+              const newElo = Math.min(3200, Math.max(400, parsed));
+
+              prevEloForMilestoneRef.current = newElo;
+              setRatedState(prev => {
+                  const next = {
+                      ...prev,
+                      elo: newElo,
+                      peakElo: newElo,
+                      played: 0,
+                      lastDelta: null,
+                      calibratedFromChessCom: false,
+                      history: [...(prev.history || []).slice(-39), newElo]
+                  };
+                  localStorage.setItem('tactic_rated_state', JSON.stringify(next));
+                  return next;
+              });
+
+              const nextFloor = Math.min(3200, Math.max(500, Math.ceil((newElo + 1) / 50) * 50));
+              const nextGoal = computeDefaultTargetElo(newElo);
+              updateTargetElo(nextGoal, nextFloor);
+
+              // Régénère les séances en cours et les défis du jour non commencés au nouvel Elo
+              saveRoutineSession(null);
+              saveThemesSession(null);
+              setDailySets(prev => {
+                  const next = { ...prev };
+                  Object.keys(next).forEach(d => {
+                      if (!history[getHistoryKey(d)]) delete next[d];
+                  });
+                  localStorage.setItem('tactic_daily_sets', JSON.stringify(next));
+                  return next;
+              });
+
+              setRecalibrateInput(String(newElo));
+              setShowRecalibratePanel(false);
+              setRecalibrateNotice(`Elo recalibré à ${newElo} (objectif ${roundTargetElo(nextGoal, nextFloor)} Elo · calibrage rapide activé).`);
+              setTimeout(() => setRecalibrateNotice(''), 4500);
+              return true;
           };
 
           const applyChessComCalibration = (rapidRating, force = false) => {
@@ -1949,10 +2005,24 @@
               );
           };
 
+          const extractActiveChessComRating = (modeObj) => {
+              const rating = modeObj?.last?.rating || null;
+              if (!rating) return null;
+              const rec = modeObj?.record;
+              if (rec && ((rec.win || 0) + (rec.loss || 0) + (rec.draw || 0)) === 0) return null;
+              return rating;
+          };
+
+          const extractChessComStats = (st) => ({
+              rapid: extractActiveChessComRating(st?.chess_rapid),
+              blitz: extractActiveChessComRating(st?.chess_blitz),
+              bullet: extractActiveChessComRating(st?.chess_bullet)
+          });
+
           const getPreferredEloFromStats = (extractedStats, style) => {
               if (!extractedStats) return null;
-              if (style === 'blitz') return extractedStats.blitz || extractedStats.rapid || null;
-              return extractedStats.rapid || extractedStats.blitz || null;
+              if (style === 'blitz') return extractedStats.blitz || extractedStats.rapid || extractedStats.bullet || null;
+              return extractedStats.rapid || extractedStats.blitz || extractedStats.bullet || null;
           };
 
           const getPlayStyleLabel = (style) => {
@@ -2047,11 +2117,7 @@
               setScanStatus({ scanning: true, text: 'Récupération de ton Elo Chess.com...', progress: 40 });
               try {
                   const st = await fetchChessComJson(`https://api.chess.com/pub/player/${encodeURIComponent(cleanUser)}/stats`);
-                  const extractedStats = {
-                      rapid: st.chess_rapid?.last?.rating || null,
-                      blitz: st.chess_blitz?.last?.rating || null,
-                      bullet: st.chess_bullet?.last?.rating || null
-                  };
+                  extractedStats = extractChessComStats(st);
                   setChessComStats(extractedStats);
                   localStorage.setItem('tactic_chesscom_stats', JSON.stringify(extractedStats));
                   const refElo = getPreferredEloFromStats(extractedStats, playStylePref);
@@ -2282,11 +2348,13 @@
                       setOnboardingError(`L'objectif Elo doit être supérieur ou égal à votre Elo actuel (${manualVal}).`);
                       return;
                   }
+                  prevEloForMilestoneRef.current = manualVal;
                   setRatedState(prev => {
                       const next = {
                           ...prev,
                           elo: manualVal,
-                          peakElo: Math.max(prev.peakElo || manualVal, manualVal),
+                          peakElo: manualVal,
+                          played: 0,
                           calibratedFromChessCom: false,
                           lastDelta: null,
                           history: [...(prev.history || []).slice(-39), manualVal]
@@ -2294,10 +2362,12 @@
                       localStorage.setItem('tactic_rated_state', JSON.stringify(next));
                       return next;
                   });
+                  const manualFloor = Math.min(3200, Math.max(500, Math.ceil((manualVal + 1) / 50) * 50));
                   const chosenTarget = hasCustomTarget ? parsedTarget : computeDefaultTargetElo(manualVal);
-                  updateTargetElo(chosenTarget, Math.min(3200, Math.max(500, manualVal)));
+                  updateTargetElo(chosenTarget, manualFloor);
                   localStorage.setItem('tactic_play_style', playStylePref);
                   localStorage.setItem('tactic_onboarding_done', 'true');
+                  setOnboardingEmptyCCUser('');
                   setShowOnboarding(false);
                   return;
               }
@@ -2311,24 +2381,34 @@
               setOnboardingLoading(true);
               try {
                   const st = await fetchChessComJson(`https://api.chess.com/pub/player/${encodeURIComponent(cleanUser)}/stats`);
-                  const extractedStats = {
-                      rapid: st.chess_rapid?.last?.rating || null,
-                      blitz: st.chess_blitz?.last?.rating || null,
-                      bullet: st.chess_bullet?.last?.rating || null
-                  };
-                  const detectedElo = getPreferredEloFromStats(extractedStats, playStylePref);
-                  const baseElo = detectedElo || ratedState.elo;
-                  if (detectedElo) {
-                      applyChessComCalibration(detectedElo, true);
-                  }
-                  const parsedTarget = parseInt(onboardingTargetElo, 10);
-                  const chosenTarget = (!isNaN(parsedTarget) && parsedTarget >= baseElo && parsedTarget <= 3200)
-                      ? parsedTarget
-                      : computeDefaultTargetElo(baseElo);
-                  updateTargetElo(chosenTarget, Math.min(3200, Math.max(500, baseElo)));
+                  const extractedStats = extractChessComStats(st);
+                  setChessComUser(cleanUser);
+                  setChessComStats(extractedStats);
                   localStorage.setItem('tactic_chesscom_user', cleanUser);
+                  localStorage.setItem('tactic_chesscom_stats', JSON.stringify(extractedStats));
+
+                  const detectedElo = getPreferredEloFromStats(extractedStats, playStylePref);
+
+                  // Compte Chess.com valide mais 0 partie classée : on garde le pseudo lié et on propose les 4 niveaux
+                  if (!detectedElo) {
+                      setOnboardingLoading(false);
+                      setOnboardingEmptyCCUser(cleanUser);
+                      setOnboardingManualElo(String(DEFAULT_START_ELO));
+                      setOnboardingTab('manual');
+                      return;
+                  }
+
+                  prevEloForMilestoneRef.current = detectedElo;
+                  applyChessComCalibration(detectedElo, true);
+                  const detectedFloor = Math.min(3200, Math.max(500, Math.ceil((detectedElo + 1) / 50) * 50));
+                  const parsedTarget = parseInt(onboardingTargetElo, 10);
+                  const chosenTarget = (!isNaN(parsedTarget) && parsedTarget >= detectedElo && parsedTarget <= 3200)
+                      ? parsedTarget
+                      : computeDefaultTargetElo(detectedElo);
+                  updateTargetElo(chosenTarget, detectedFloor);
                   localStorage.setItem('tactic_play_style', playStylePref);
                   localStorage.setItem('tactic_onboarding_done', 'true');
+                  setOnboardingEmptyCCUser('');
                   setOnboardingLoading(false);
                   setShowOnboarding(false);
 
@@ -2662,7 +2742,7 @@
                       return next;
                   });
               }
-          }, [selectedDate, history, databases, gameMode, dailySets]);
+          }, [selectedDate, history, databases, gameMode, dailySets, ratedState.elo]);
 
           // Chronomètre global + sauvegarde continue du temps restant d'échauffement
           useEffect(() => {
@@ -4600,24 +4680,59 @@
                                           Récupération automatique de votre Elo officiel et analyse Stockfish de vos 6 dernières parties.
                                       </p>
                                   </div>
-                              ) : (
-                                  <div className="bg-slate-950/70 p-4 rounded-xl border border-slate-800 space-y-2">
-                                      <label className="text-xs font-semibold text-slate-300 block">
-                                          Elo actuel
-                                      </label>
-                                      <input
-                                          type="number"
-                                          min="400"
-                                          max="3200"
-                                          step="10"
-                                          value={onboardingManualElo}
-                                          onChange={e => setOnboardingManualElo(e.target.value)}
-                                          placeholder="1900"
-                                          className="w-full bg-slate-900 border border-slate-700 focus:border-amber-500 rounded-xl px-3.5 py-2.5 text-lg font-mono font-bold text-amber-400 outline-none transition"
-                                      />
-                                      <p className="text-[11px] text-slate-400">
-                                          Vous pourrez lier un compte Chess.com ultérieurement depuis l'onglet Profil.
-                                      </p>
+                             ) : (
+                                  <div className="bg-slate-950/70 p-4 rounded-xl border border-slate-800 space-y-3">
+                                      {onboardingEmptyCCUser && (
+                                          <div className="p-3 rounded-xl bg-amber-500/10 border border-amber-500/35 text-xs text-slate-200 leading-relaxed">
+                                              Compte <strong className="text-amber-400">{onboardingEmptyCCUser}</strong> bien relié, mais aucune partie classée n'a été détectée. Choisissez votre niveau de départ :
+                                          </div>
+                                      )}
+
+                                      <div className="grid grid-cols-2 gap-2">
+                                          {STARTER_ELO_LEVELS.map(lvl => {
+                                              const isSelected = parseInt(onboardingManualElo, 10) === lvl.elo;
+                                              return (
+                                                  <button
+                                                      key={lvl.elo}
+                                                      type="button"
+                                                      onClick={() => setOnboardingManualElo(String(lvl.elo))}
+                                                      className={`p-2.5 rounded-xl border text-left transition ${
+                                                          isSelected
+                                                              ? 'bg-amber-500/15 border-amber-500 text-slate-100'
+                                                              : 'bg-slate-900/80 border-slate-800 text-slate-300 hover:border-slate-700'
+                                                      }`}
+                                                  >
+                                                      <div className="flex items-center justify-between gap-1">
+                                                          <span className="text-xs font-bold text-slate-100">{lvl.label}</span>
+                                                          <span className="text-xs font-mono font-bold text-amber-400">{lvl.elo}</span>
+                                                      </div>
+                                                      <div className="text-[10px] text-slate-400 mt-0.5 leading-tight">{lvl.desc}</div>
+                                                  </button>
+                                              );
+                                          })}
+                                      </div>
+
+                                      <div className="space-y-1.5">
+                                          <label className="text-xs font-semibold text-slate-300 block">
+                                              Ou saisir un Elo précis
+                                          </label>
+                                          <input
+                                              type="number"
+                                              min="400"
+                                              max="3200"
+                                              step="10"
+                                              value={onboardingManualElo}
+                                              onChange={e => setOnboardingManualElo(e.target.value)}
+                                              placeholder="1000"
+                                              className="w-full bg-slate-900 border border-slate-700 focus:border-amber-500 rounded-xl px-3.5 py-2 text-base font-mono font-bold text-amber-400 outline-none transition"
+                                          />
+                                      </div>
+
+                                      {!onboardingEmptyCCUser && (
+                                          <p className="text-[11px] text-slate-400">
+                                              Vous pourrez lier un compte Chess.com ultérieurement depuis l'onglet Profil.
+                                          </p>
+                                      )}
                                   </div>
                               )}
                           </div>
@@ -7247,6 +7362,97 @@
                                                           </button>
                                                       </div>
                                                   )}
+                                              </div>
+                                          )}
+                                      </div>
+									  
+									  {/* Niveau Elo actuel & Recalibrage manuel */}
+                                      <div className="pt-4 border-t border-slate-800/80 space-y-3">
+                                          <div className="flex items-center justify-between gap-2">
+                                              <div>
+                                                  <div className="flex items-center gap-2 flex-wrap">
+                                                      <span className="text-xs font-semibold text-slate-200">Elo tactique actuel</span>
+                                                      {!ratedState.calibratedFromChessCom && (ratedState.played || 0) < 10 && (
+                                                          <span className="px-2 py-0.5 rounded-full text-[10px] font-mono font-semibold bg-amber-500/15 border border-amber-500/30 text-amber-400">
+                                                              Calibrage rapide ({10 - (ratedState.played || 0)} rest.)
+                                                          </span>
+                                                      )}
+                                                  </div>
+                                                  <span className="text-[11px] text-slate-400">
+                                                      Ajustez votre point de départ si les problèmes sont trop durs ou trop simples
+                                                  </span>
+                                              </div>
+                                              <div className="flex items-center gap-2 shrink-0">
+                                                  <span className="font-mono font-bold text-base text-amber-400">{ratedState.elo}</span>
+                                                  <button
+                                                      type="button"
+                                                      onClick={() => {
+                                                          setRecalibrateInput(String(ratedState.elo || DEFAULT_START_ELO));
+                                                          setShowRecalibratePanel(prev => !prev);
+                                                      }}
+                                                      className="px-3 py-1.5 bg-slate-950 hover:bg-slate-800 border border-slate-800 rounded-lg text-xs font-semibold text-slate-200 transition"
+                                                  >
+                                                      {showRecalibratePanel ? 'Fermer' : 'Recalibrer'}
+                                                  </button>
+                                              </div>
+                                          </div>
+
+                                          {showRecalibratePanel && (
+                                              <div className="bg-slate-950/70 p-3.5 rounded-xl border border-slate-800 space-y-3 animate-view-fade">
+                                                  <div className="grid grid-cols-2 gap-2">
+                                                      {STARTER_ELO_LEVELS.map(lvl => {
+                                                          const isSel = parseInt(recalibrateInput, 10) === lvl.elo;
+                                                          return (
+                                                              <button
+                                                                  key={lvl.elo}
+                                                                  type="button"
+                                                                  onClick={() => setRecalibrateInput(String(lvl.elo))}
+                                                                  className={`p-2.5 rounded-xl border text-left transition ${
+                                                                      isSel
+                                                                          ? 'bg-amber-500/15 border-amber-500 text-slate-100'
+                                                                          : 'bg-slate-900 border-slate-800 text-slate-300 hover:border-slate-700'
+                                                                  }`}
+                                                              >
+                                                                  <div className="flex items-center justify-between gap-1">
+                                                                      <span className="text-xs font-bold text-slate-100">{lvl.label}</span>
+                                                                      <span className="text-xs font-mono font-bold text-amber-400">{lvl.elo}</span>
+                                                                  </div>
+                                                                  <div className="text-[10px] text-slate-400 mt-0.5 leading-tight">{lvl.desc}</div>
+                                                              </button>
+                                                          );
+                                                      })}
+                                                  </div>
+
+                                                  <div className="flex items-center gap-2">
+                                                      <input
+                                                          type="number"
+                                                          min="400"
+                                                          max="3200"
+                                                          step="25"
+                                                          value={recalibrateInput}
+                                                          onChange={e => setRecalibrateInput(e.target.value)}
+                                                          onKeyDown={e => { if (e.key === 'Enter') recalibrateUserElo(recalibrateInput); }}
+                                                          placeholder="1000"
+                                                          className="flex-1 bg-slate-900 border border-slate-700 focus:border-amber-500 rounded-xl px-3 py-2 text-sm font-mono font-bold text-amber-400 outline-none"
+                                                      />
+                                                      <button
+                                                          type="button"
+                                                          onClick={() => recalibrateUserElo(recalibrateInput)}
+                                                          className="px-4 py-2 bg-amber-500 hover:bg-amber-400 text-slate-950 rounded-xl text-xs font-bold transition shrink-0"
+                                                      >
+                                                          Appliquer
+                                                      </button>
+                                                  </div>
+
+                                                  <p className="text-[11px] text-slate-400 leading-snug">
+                                                      Met à jour l'objectif Elo, les futures séances et active le calibrage accéléré sur les 10 prochains problèmes classés (vos statistiques globales sont conservées).
+                                                  </p>
+                                              </div>
+                                          )}
+
+                                          {recalibrateNotice && (
+                                              <div className="px-3 py-2 rounded-lg bg-emerald-500/10 border border-emerald-500/30 text-xs text-emerald-400 font-medium">
+                                                  {recalibrateNotice}
                                               </div>
                                           )}
                                       </div>
