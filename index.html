@@ -1303,7 +1303,30 @@
                   setTargetEloInput(String(nextGoal));
                   localStorage.setItem('tactic_target_elo', String(nextGoal));
               }
-          }, [ratedState.elo, ratedState.lastDelta, minTargetElo, targetElo]);
+          }, [ratedState.elo, ratedState.lastDelta, minTargetElo]);
+
+          // Installation PWA hors-ligne
+          const [deferredPwaPrompt, setDeferredPwaPrompt] = useState(null);
+          const [isPwaInstalled, setIsPwaInstalled] = useState(() =>
+              window.matchMedia('(display-mode: standalone)').matches || window.navigator.standalone === true
+          );
+
+          useEffect(() => {
+              const onBeforeInstall = (e) => {
+                  e.preventDefault();
+                  setDeferredPwaPrompt(e);
+              };
+              const onAppInstalled = () => {
+                  setIsPwaInstalled(true);
+                  setDeferredPwaPrompt(null);
+              };
+              window.addEventListener('beforeinstallprompt', onBeforeInstall);
+              window.addEventListener('appinstalled', onAppInstalled);
+              return () => {
+                  window.removeEventListener('beforeinstallprompt', onBeforeInstall);
+                  window.removeEventListener('appinstalled', onAppInstalled);
+              };
+          }, []);
 
           const handleInstallPwa = async () => {
               if (!deferredPwaPrompt) return;
@@ -1314,6 +1337,7 @@
               } catch (e) {}
               setDeferredPwaPrompt(null);
           };
+		  
 		  const getHistoryKey = (date) => `${date}_perso`;
 
           // Redirige vers Routine si l'ancien mode 'rated' était actif
@@ -4352,7 +4376,10 @@
                                   </div>
                                   <button
                                       type="button"
-                                      onClick={startGuidedTour}
+                                      onClick={() => {
+                                          if (typeof startGuidedTour === 'function') startGuidedTour();
+                                          else setShowSettings(false);
+                                      }}
                                       className="px-2.5 py-1.5 rounded-lg bg-slate-950 hover:bg-slate-800 border border-slate-800 text-[11px] font-semibold text-amber-400 transition shrink-0"
                                   >
                                       Revoir le guide
@@ -7705,7 +7732,7 @@
               return (
                   <div
                       ref={boardRef}
-                      className={`w-full h-full grid grid-cols-8 grid-rows-8 border-0 lg:border lg:border-slate-800 rounded-none lg:rounded-xl overflow-hidden shadow-2xl relative select-none ${(puzzleState === 'playing' || isAnalysisActive) ? 'touch-none' : 'touch-pan-y'}`}
+                      className={`w-full h-full grid grid-cols-8 grid-rows-8 border-0 lg:border lg:border-slate-800 rounded-none lg:rounded-xl overflow-hidden shadow-2xl relative isolate z-0 select-none ${(puzzleState === 'playing' || isAnalysisActive) ? 'touch-none' : 'touch-pan-y'}`}
                   >
                       {visualBoard.map((row, visualR) =>
                           row.map((charPiece, visualC) => {
@@ -8467,7 +8494,7 @@
                                       if (!hintPt && !blunderArrow && !sfArrow) return null;
 
                                       return (
-                                          <svg viewBox="0 0 800 800" className="absolute inset-0 w-full h-full pointer-events-none z-20">
+                                          <svg viewBox="0 0 800 800" className="absolute inset-0 w-full h-full pointer-events-none z-40">
                                               {blunderArrow && (
                                                   <g>
                                                       <circle
