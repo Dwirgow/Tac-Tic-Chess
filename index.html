@@ -742,6 +742,112 @@
             };
         };
 
+        // ===== MOTEUR D'ÉCHECS : Stockfish 19 (WebAssembly) avec repli automatique sur Stockfish 10 =====
+        // Stockfish 19 « lite » (≈ 1,7 Mo, un seul thread, aucun réglage serveur nécessaire) est chargé depuis
+        // un CDN. S'il ne démarre pas (hors ligne, réseau filtré, navigateur ancien...), l'appli retombe sur
+        // l'ancien Stockfish 10 : elle fonctionne donc dans tous les cas.
+        const SF19_JS_URL = 'https://cdn.jsdelivr.net/npm/stockfish@19.0.2/bin/stockfish-19-lite-single.js';
+        const SF19_WASM_URL = 'https://cdn.jsdelivr.net/npm/stockfish@19.0.2/bin/stockfish-19-lite-single.wasm';
+        const SF10_JS_URL = 'https://cdnjs.cloudflare.com/ajax/libs/stockfish.js/10.0.2/stockfish.js';
+
+        // Un Worker ne peut pas être créé directement depuis une autre origine : on passe par un petit Blob.
+        // Le fragment (#...) indique au moteur où trouver son fichier .wasm.
+        const makeEngineWorker = (scriptUrl, wasmUrl = null) => {
+            const blob = new Blob([`importScripts('${scriptUrl}');`], { type: 'application/javascript' });
+            return new Worker(URL.createObjectURL(blob) + (wasmUrl ? '#' + encodeURIComponent(wasmUrl) : ''));
+        };
+
+        // Envoie "uci" et attend "uciok" : true si le moteur répond avant le délai
+        const waitForUciOk = (worker, timeoutMs) => new Promise((resolve) => {
+            let finished = false;
+            let timer = null;
+            const end = (ok) => {
+                if (finished) return;
+                finished = true;
+                clearTimeout(timer);
+                worker.removeEventListener('message', onMsg);
+                worker.removeEventListener('error', onErr);
+                resolve(ok);
+            };
+            const onMsg = (e) => { if (typeof e.data === 'string' && e.data.startsWith('uciok')) end(true); };
+            const onErr = () => end(false);
+            timer = setTimeout(() => end(false), timeoutMs);
+            worker.addEventListener('message', onMsg);
+            worker.addEventListener('error', onErr);
+            worker.postMessage('uci');
+        });
+
+        let stockfish19Failed = false; // si Stockfish 19 a échoué une fois, on ne réessaie pas avant le prochain lancement
+        const createStockfishWorker = async () => {
+            if (!stockfish19Failed) {
+                let w = null;
+                try {
+                    w = makeEngineWorker(SF19_JS_URL, SF19_WASM_URL);
+                    if (await waitForUciOk(w, 15000)) return { worker: w, engine: 'Stockfish 19' };
+                } catch (e) { /* on bascule sur le repli */ }
+                try { if (w) w.terminate(); } catch (e) {}
+                stockfish19Failed = true;
+                console.warn('Stockfish 19 indisponible : utilisation de Stockfish 10.');
+            }
+            const w10 = makeEngineWorker(SF10_JS_URL);
+            await waitForUciOk(w10, 4000);
+            return { worker: w10, engine: 'Stockfish 10' };
+        };
+
+        // ===== SÉRIE DE GAFFES PERSISTANTE =====
+        // Une « série » = liste ordonnée de gaffes + résultat de chacune ('solved' | 'failed' | null).
+        // Elle reste identique tant que le joueur ne clique pas sur « Actualiser » : on y garde les gaffes
+        // réussies ET ratées, et on y AJOUTE seulement les nouvelles gaffes détectées, à la suite.
+        const getCcSeriesCounts = (session) => {
+            const puzzles = session?.puzzles || [];
+            let solved = 0, failed = 0;
+            for (let i = 0; i < puzzles.length; i++) {
+                const r = session.results?.[i] ?? null;
+                if (r === 'solved') solved++;
+                else if (r === 'failed') failed++;
+            }
+            // « à corriger » = tout ce qui n'est pas réussi (non jouées + ratées)
+            return { total: puzzles.length, solved, failed, pending: puzzles.length - solved };
+        };
+
+        // Ajoute à la suite de la série les gaffes nouvelles (absentes) et range les carrés terminés en tête
+        const ccSeriesSync = (session, allPuzzles) => {
+            const puzzles = [...(session?.puzzles || [])];
+            const results = puzzles.map((_, i) => session.results?.[i] ?? null);
+            const known = new Set(puzzles.map(p => p.id));
+            const fresh = (allPuzzles || []).filter(p => !p.mastered && !known.has(p.id));
+            if (fresh.length > 0) {
+                const added = interleaveChessComBlunders(fresh, `add_${puzzles.length}`);
+                puzzles.push(...added);
+                results.push(...added.map(() => null));
+            }
+            const c = compactChessComQueue(puzzles, results);
+            const sig = (ps, rs) => ps.map((p, i) => `${p.id}:${rs[i] ?? ''}`).join('|');
+            const changed = sig(c.puzzles, c.results) !== sig(session?.puzzles || [], session?.results || []);
+            return { puzzles: c.puzzles, results: c.results, firstOpenIdx: c.firstOpenIdx, changed };
+        };
+
+        // Prépare une passe de correction. S'il ne reste plus de gaffe « non jouée », les ratées sont retentées.
+        // Retourne null s'il n'y a plus rien à corriger.
+        const ccSeriesStartPass = (session) => {
+            const puzzles = session?.puzzles || [];
+            if (puzzles.length === 0) return null;
+            let results = puzzles.map((_, i) => session.results?.[i] ?? null);
+            if (!results.some(r => r === null)) {
+                if (!results.some(r => r === 'failed')) return null;
+                results = results.map(r => (r === 'failed' ? null : r));
+            }
+            return compactChessComQueue(puzzles, results);
+        };
+
+        // Nouvelle série composée des gaffes non maîtrisées (null s'il n'y en a aucune)
+        const ccSeriesCreate = (allPuzzles, seed) => {
+            const pending = (allPuzzles || []).filter(p => !p.mastered);
+            if (pending.length === 0) return null;
+            const puzzles = interleaveChessComBlunders(pending, seed);
+            return { status: 'ready', puzzles, results: puzzles.map(() => null), currentIndex: 0 };
+        };
+
         // Remise à zéro unique des anciennes statistiques pour repartir sur une base 100 % saine
         // (conserve le compte Chess.com, les gaffes importées, l'Elo actuel et les préférences)
         const ensureCleanStatsBaseline = () => {
@@ -1059,6 +1165,7 @@
 
           // ETATS POUR STOCKFISH ET VARIANTES LIBRES
           const [engineWorker, setEngineWorker] = useState(null);
+          const [engineName, setEngineName] = useState('');
           const [analysis, setAnalysis] = useState({ eval: '', pv: '' });
           const [isAnalysisActive, setIsAnalysisActive] = useState(false);
           const [currentLine, setCurrentLine] = useState([]); 
@@ -1362,6 +1469,10 @@
               if (mode === 'routine' && (phase === 2 || phase === 3 || phase === 4)) return true;
               if (mode === 'daily' && !practice) return true;
               if (mode === 'themes') return true;
+              if (mode === 'woodpecker') {
+        return woodpeckerState?.currentCycle === 1
+            && currentPuzzleIdx < (woodpeckerState?.originalCount || 0);
+            }
               return false;
           };
 
@@ -2066,46 +2177,77 @@
               return plies;
           };
 
-          const evalPositionWithWorker = (worker, fen, depth = 10) => {
+          // Évalue une position avec Stockfish. Retourne :
+          //   cp      : score du meilleur coup, en centipions du point de vue des BLANCS
+          //   bestMove: meilleur coup (UCI) ; pv : variante principale ; depth : profondeur réellement atteinte
+          //   top     : [{ move, cp }, ...] les `multiPv` meilleurs coups (cp du point de vue des blancs)
+          // Le moteur est TOUJOURS resynchronisé avant la recherche (stop + isready) pour ne jamais lire le
+          // résultat tardif d'une analyse précédente (cause d'évaluations décalées d'une position à l'autre).
+          const evalPositionWithWorker = (worker, fen, depth = 10, multiPv = 1) => {
               return new Promise((resolve) => {
-                  let lastScore = 0;
+                  const isWhite = fen.split(' ')[1] === 'w';
+                  const lines = {};
                   let bestMove = null;
-                  let bestPv = '';
-                  const isWhite = fen.includes(' w ');
-                  const timeout = setTimeout(() => {
+                  let phase = 'sync';
+                  let softTimer = null;
+                  let hardTimer = null;
+                  const SOFT_MS = 6000;
+
+                  const finish = () => {
+                      clearTimeout(softTimer);
+                      clearTimeout(hardTimer);
                       worker.removeEventListener('message', onMsg);
-                      resolve({ cp: lastScore, bestMove, pv: bestPv });
-                  }, 2500);
+                      const idxs = Object.keys(lines).map(Number).sort((a, b) => a - b);
+                      const top = idxs.map(k => ({ move: lines[k].pv.split(' ')[0], cp: lines[k].cp }));
+                      resolve({
+                          cp: top.length ? top[0].cp : 0,
+                          pv: lines[1] ? lines[1].pv : '',
+                          bestMove,
+                          depth: idxs.length ? Math.min(...idxs.map(k => lines[k].depth)) : 0,
+                          top
+                      });
+                  };
 
                   const onMsg = (e) => {
                       const line = e.data;
                       if (typeof line !== 'string') return;
-                      if (line.startsWith('info') && line.includes('score')) {
-                          const cpM = line.match(/score cp (-?\d+)/);
-                          const mateM = line.match(/score mate (-?\d+)/);
-                          if (cpM) {
-                              let v = parseInt(cpM[1], 10);
-                              lastScore = isWhite ? v : -v;
-                          } else if (mateM) {
-                              let m = parseInt(mateM[1], 10);
-                              let sign = m > 0 ? 1 : -1;
-                              if (!isWhite) sign = -sign;
-                              lastScore = sign * 1200;
+
+                      // Phase 1 : on ignore tout (y compris un éventuel "bestmove" tardif) jusqu'à "readyok"
+                      if (phase === 'sync') {
+                          if (line.startsWith('readyok')) {
+                              phase = 'search';
+                              worker.postMessage(`setoption name MultiPV value ${multiPv}`);
+                              worker.postMessage(`position fen ${fen}`);
+                              worker.postMessage(`go depth ${depth}`);
+                              // Délai dépassé : on demande l'arrêt et on ATTEND quand même le "bestmove"
+                              softTimer = setTimeout(() => worker.postMessage('stop'), SOFT_MS);
+                              hardTimer = setTimeout(finish, SOFT_MS + 8000);
                           }
-                          const pvM = line.match(/ pv (.*)/);
-                          if (pvM) bestPv = pvM[1];
+                          return;
+                      }
+
+                      // Phase 2 : lecture de la recherche
+                      if (line.startsWith('info') && line.includes(' score ') && line.includes(' pv ')) {
+                          if (line.includes('lowerbound') || line.includes('upperbound')) return;
+                          const idx = parseInt((line.match(/ multipv (\d+)/) || [0, '1'])[1], 10);
+                          const d = parseInt((line.match(/ depth (\d+)/) || [0, '0'])[1], 10);
+                          const cpM = line.match(/ score cp (-?\d+)/);
+                          const mateM = line.match(/ score mate (-?\d+)/);
+                          let v;
+                          if (cpM) v = parseInt(cpM[1], 10);
+                          else if (mateM) v = parseInt(mateM[1], 10) > 0 ? 1200 : -1200;
+                          else return;
+                          lines[idx] = { cp: isWhite ? v : -v, pv: line.split(' pv ')[1].trim(), depth: d };
                       } else if (line.startsWith('bestmove')) {
-                          clearTimeout(timeout);
-                          worker.removeEventListener('message', onMsg);
                           const parts = line.split(' ');
                           bestMove = parts[1] && parts[1] !== '(none)' ? parts[1] : null;
-                          resolve({ cp: lastScore, bestMove, pv: bestPv });
+                          finish();
                       }
                   };
+
                   worker.addEventListener('message', onMsg);
                   worker.postMessage('stop');
-                  worker.postMessage(`position fen ${fen}`);
-                  worker.postMessage(`go depth ${depth}`);
+                  worker.postMessage('isready');
               });
           };
 
@@ -2142,7 +2284,8 @@
                   customUser = null,
                   customStyle = null,
                   calibrateNow = false,
-                  prefetchedStats = null
+                  prefetchedStats = null,
+                  silent = false // true = mise à jour automatique (messages discrets)
               } = opts;
 
               const cleanUser = cleanChessComUsername(customUser !== null ? customUser : chessComUser);
@@ -2153,7 +2296,7 @@
               localStorage.setItem('tactic_chesscom_user', cleanUser);
               setPlayStylePref(activeStyle);
               localStorage.setItem('tactic_play_style', activeStyle);
-              setScanStatus({ scanning: true, text: 'Connexion à Chess.com...', progress: 6 });
+              setScanStatus({ scanning: true, text: silent ? 'Mise à jour automatique de vos gaffes...' : 'Connexion à Chess.com...', progress: 6 });
 
               let tempWorker = null;
               try {
@@ -2222,18 +2365,24 @@
                   if (gamesToAnalyze.length === 0) {
                       setScanStatus({
                           scanning: false,
-                          text: `Compte à jour : aucune nouvelle partie depuis ta dernière synchro (${selectedWindowGames.length} vérifiées).`,
+                          text: silent ? '' : `Compte à jour : aucune nouvelle partie depuis ta dernière synchro (${selectedWindowGames.length} vérifiées).`,
                           progress: 100
                       });
                       return;
                   }
 
-                  const blob = new Blob(["importScripts('https://cdnjs.cloudflare.com/ajax/libs/stockfish.js/10.0.2/stockfish.js');"], { type: 'application/javascript' });
-                  tempWorker = new Worker(URL.createObjectURL(blob));
-                  tempWorker.postMessage('uci');
-                  await new Promise(r => setTimeout(r, 250));
+                  setScanStatus({ scanning: true, text: silent ? 'Mise à jour automatique de vos gaffes...' : 'Démarrage du moteur d\'analyse...', progress: 7 });
+                  const eng = await createStockfishWorker();
+                  tempWorker = eng.worker;
+                  // Moteur récent = analyse plus profonde (donc plus fiable) dans un temps comparable
+                  const CC_DEPTH = eng.engine === 'Stockfish 19' ? 14 : 10;
+                  const CC_DEPTH_MULTI = CC_DEPTH - 2; // liste des coups acceptables (plusieurs variantes)
 
                   const newBlunders = [];
+                  // Réglages de la détection (à ajuster si besoin)
+                  const CC_MIN_DEPTH = 8;          // profondeur minimale pour qu'une analyse soit jugée fiable
+                  const CC_MAX_ALREADY_LOST = -150; // position déjà plus mauvaise que -1,5 pion : ignorée
+                  const CC_OK_TOLERANCE = 60;      // un coup à moins de 0,6 pion du meilleur est accepté
                   const newlyScannedKeys = [];
 
                   for (let gIdx = 0; gIdx < gamesToAnalyze.length; gIdx++) {
@@ -2263,17 +2412,33 @@
                               progress: pct
                           });
 
-                          const beforeEval = await evalPositionWithWorker(tempWorker, plies[i].fenBefore, 10);
+                          const beforeEval = await evalPositionWithWorker(tempWorker, plies[i].fenBefore, CC_DEPTH);
                           if (!beforeEval.bestMove || beforeEval.bestMove === plies[i].moveUci) continue;
+                          // Analyse interrompue trop tôt (délai dépassé) : résultat peu fiable, on ignore la position
+                          if (beforeEval.depth < CC_MIN_DEPTH) continue;
 
-                          const userScoreBefore = userColor === 'w' ? beforeEval.cp : -beforeEval.cp;
-                          if (userScoreBefore < -320) continue;
+                          const sgn = userColor === 'w' ? 1 : -1;
+                          const userScoreBefore = sgn * beforeEval.cp;
+                          // Position déjà (presque) perdue : aucun intérêt de chercher "le meilleur coup"
+                          if (userScoreBefore < CC_MAX_ALREADY_LOST) continue;
 
-                          const afterEval = await evalPositionWithWorker(tempWorker, plies[i].fenAfter, 10);
-                          const userScoreAfter = userColor === 'w' ? afterEval.cp : -afterEval.cp;
+                          const afterEval = await evalPositionWithWorker(tempWorker, plies[i].fenAfter, CC_DEPTH);
+                          if (afterEval.depth < CC_MIN_DEPTH) continue;
+                          const userScoreAfter = sgn * afterEval.cp;
                           const drop = userScoreBefore - userScoreAfter;
 
                           if (drop >= 180 && userScoreAfter < 380) {
+                              // Liste des coups acceptables : ceux qui restent à moins de CC_OK_TOLERANCE cp du meilleur
+                              // (évite de refuser un coup aussi bon que celui du moteur)
+                              const multi = await evalPositionWithWorker(tempWorker, plies[i].fenBefore, CC_DEPTH_MULTI, 10);
+                              let okMoves = [beforeEval.bestMove];
+                              if (multi.depth >= CC_MIN_DEPTH && multi.top.length > 0) {
+                                  const refScore = sgn * multi.top[0].cp;
+                                  okMoves = multi.top
+                                      .filter(l => sgn * l.cp >= refScore - CC_OK_TOLERANCE && l.move !== plies[i].moveUci)
+                                      .map(l => l.move);
+                                  if (!okMoves.includes(beforeEval.bestMove)) okMoves.unshift(beforeEval.bestMove);
+                              }
                               const puzId = `cc_${(g.uuid || g.end_time || gIdx)}_${i}`;
                               const bestSan = formatPV(plies[i].fenBefore, beforeEval.bestMove);
                               const pvLine = formatPV(plies[i].fenBefore, beforeEval.pv || beforeEval.bestMove);
@@ -2289,6 +2454,7 @@
                                   elo: userRating,
                                   fen: plies[i - 1].fenBefore,
                                   moves: [plies[i - 1].moveUci, beforeEval.bestMove],
+                                  okMoves: okMoves,
                                   color: userColor,
                                   themes: autoThemes,
                                   mastered: false,
@@ -2307,9 +2473,10 @@
                       return mergedKeys;
                   });
 
+                  if (forceRescan) saveChessComSession(null);
                   setChessComPuzzles(prev => {
                       const map = new Map();
-                      prev.forEach(p => map.set(p.id, p));
+                      (forceRescan ? [] : prev).forEach(p => map.set(p.id, p)); // « Ré-analyser » repart d'une liste propre
                       newBlunders.forEach(p => { if (!map.has(p.id)) map.set(p.id, p); });
                       const merged = Array.from(map.values());
                       localStorage.setItem('tactic_chesscom_puzzles', JSON.stringify(merged));
@@ -2318,11 +2485,13 @@
 
                   setScanStatus({
                       scanning: false,
-                      text: `Synchro réussie : ${gamesToAnalyze.length} nouvelle(s) partie(s) analysée(s), ${newBlunders.length} gaffe(s) détectée(s) !`,
+                      text: silent
+                          ? (newBlunders.length > 0 ? `Mise à jour automatique : ${newBlunders.length} nouvelle(s) gaffe(s) ajoutée(s) à votre série.` : '')
+                          : `Synchro réussie : ${gamesToAnalyze.length} nouvelle(s) partie(s) analysée(s), ${newBlunders.length} gaffe(s) détectée(s) !`,
                       progress: 100
                   });
               } catch (err) {
-                  setScanStatus({ scanning: false, text: `Erreur : ${err.message}`, progress: 0 });
+                  setScanStatus({ scanning: false, text: silent ? '' : `Erreur : ${err.message}`, progress: 0 });
               } finally {
                   if (tempWorker) tempWorker.terminate();
               }
@@ -2426,58 +2595,48 @@
           };
 
           // Synchronise et compacte la file de gaffes pour que les carrés complétés soient toujours à la suite (1, 2, 3...)
+          // La série reste identique tant que le joueur ne clique pas sur « Actualiser » :
+          // ici on se contente d'y AJOUTER les nouvelles gaffes détectées (à la suite) et de ranger les carrés.
           useEffect(() => {
-              if (!chessComSession || chessComSession.status !== 'playing') return;
+              if (!chessComSession || !chessComSession.puzzles?.length) return;
               if (view === 'playing' && gameMode === 'chesscom') return;
 
-              const puzzles = [...(chessComSession.puzzles || [])];
-              const results = [...(chessComSession.results || [])];
-              while (results.length < puzzles.length) results.push(null);
-
-              const masteredMap = new Map(chessComPuzzles.map(p => [p.id, Boolean(p.mastered)]));
-              let changed = false;
-
-              for (let i = 0; i < puzzles.length; i++) {
-                  if (results[i] === null && masteredMap.get(puzzles[i].id)) {
-                      results[i] = 'solved';
-                      changed = true;
-                  }
-              }
-
-              const existingIds = new Set(puzzles.map(p => p.id));
-              const missing = interleaveChessComBlunders(
-                  chessComPuzzles.filter(p => !p.mastered && !existingIds.has(p.id)),
-                  `add_${puzzles.length}`
-              );
-              if (missing.length > 0) {
-                  puzzles.push(...missing);
-                  results.push(...Array(missing.length).fill(null));
-                  changed = true;
-              }
-
-              let seenNull = false;
-              let hasGap = false;
-              for (let i = 0; i < results.length; i++) {
-                  if (results[i] === null) seenNull = true;
-                  else if (seenNull) { hasGap = true; break; }
-              }
-
-              if (changed || hasGap) {
-                  const compacted = compactChessComQueue(puzzles, results);
-                  if (compacted.firstOpenIdx >= compacted.puzzles.length) {
-                      saveChessComSession(null);
-                  } else {
-                      saveChessComSession({
-                          ...chessComSession,
-                          puzzles: compacted.puzzles,
-                          results: compacted.results,
-                          currentIndex: compacted.firstOpenIdx
-                      });
-                  }
+              const synced = ccSeriesSync(chessComSession, chessComPuzzles);
+              if (synced.changed) {
+                  saveChessComSession({
+                      ...chessComSession,
+                      puzzles: synced.puzzles,
+                      results: synced.results,
+                      currentIndex: synced.firstOpenIdx
+                  });
               }
           }, [chessComPuzzles, chessComSession, view, gameMode]);
 
+          const launchChessComPass = (sess, startIdx) => {
+              clearLastEloDelta();
+              saveChessComSession(sess);
+              setDailyPuzzles(sess.puzzles);
+              setGlobalTime(0);
+              setView('playing');
+              initPuzzle(startIdx, sess.puzzles);
+          };
+
           const startChessComSession = (onlyUnmastered = true) => {
+              // 1) Une série existe déjà : on la continue (ou on retente les ratées), sans la modifier
+              if (onlyUnmastered && chessComSession?.puzzles?.length) {
+                  const pass = ccSeriesStartPass(chessComSession);
+                  if (!pass) return; // plus rien à corriger
+                  launchChessComPass({
+                      ...chessComSession,
+                      status: 'playing',
+                      puzzles: pass.puzzles,
+                      results: pass.results,
+                      currentIndex: pass.firstOpenIdx
+                  }, pass.firstOpenIdx);
+                  return;
+              }
+
+              // 2) Pas de série : on en crée une
               const source = onlyUnmastered ? chessComPuzzles.filter(p => !p.mastered) : chessComPuzzles;
               const list = source.length > 0 ? source : chessComPuzzles;
               if (list.length === 0) return;
@@ -2485,43 +2644,51 @@
               const selected = (onlyUnmastered && source.length > 0)
                   ? interleaved
                   : interleaved.slice(0, 15);
-              const sess = {
+              launchChessComPass({
                   status: 'playing',
                   puzzles: selected,
                   results: Array(selected.length).fill(null),
                   currentIndex: 0
-              };
-              clearLastEloDelta();
-              saveChessComSession(sess);
-              setDailyPuzzles(selected);
-              setGlobalTime(0);
-              setView('playing');
-              initPuzzle(0, selected);
+              }, 0);
           };
 
-          const resumeChessComSession = () => {
-              if (!chessComSession || !chessComSession.puzzles?.length) return;
-              const compacted = compactChessComQueue(
-                  chessComSession.puzzles,
-                  chessComSession.results || []
-              );
-              if (compacted.firstOpenIdx >= compacted.puzzles.length) {
-                  saveChessComSession(null);
-                  return;
+          const resumeChessComSession = () => startChessComSession(true);
+
+          // « Actualiser » : compose une nouvelle série avec les gaffes encore non maîtrisées
+          // (les gaffes corrigées en sortent) et relance en arrière-plan la recherche de nouvelles gaffes.
+          const refreshChessComSeries = () => {
+              saveChessComSession(ccSeriesCreate(chessComPuzzles, Date.now().toString()));
+              if (cleanChessComUsername(chessComUser) && !scanStatus.scanning) {
+                  syncAndAnalyzeChessCom({ forceRescan: false, silent: true });
               }
-              const updatedSess = {
-                  ...chessComSession,
-                  puzzles: compacted.puzzles,
-                  results: compacted.results,
-                  currentIndex: compacted.firstOpenIdx
-              };
-              saveChessComSession(updatedSess);
-              clearLastEloDelta();
-              setDailyPuzzles(compacted.puzzles);
-              setGlobalTime(0);
-              setView('playing');
-              initPuzzle(compacted.firstOpenIdx, compacted.puzzles);
           };
+
+          // ===== MISE À JOUR AUTOMATIQUE DES GAFFES =====
+          // Une page web ne peut pas être « prévenue » d'une partie terminée sur Chess.com : on vérifie donc
+          // à l'ouverture, quand on revient sur l'appli, puis toutes les 5 minutes tant qu'elle reste ouverte.
+          const autoSyncRef = useRef(null);
+          autoSyncRef.current = syncAndAnalyzeChessCom;
+          const lastAutoSyncRef = useRef(0);
+          useEffect(() => {
+              if (showOnboarding) return;
+              if (!cleanChessComUsername(localStorage.getItem('tactic_chesscom_user') || '')) return;
+              const MIN_GAP_MS = 4 * 60 * 1000;
+              const tryAutoSync = () => {
+                  if (document.visibilityState !== 'visible') return;
+                  if (view === 'playing') return; // ne pas ralentir une correction en cours
+                  if (Date.now() - lastAutoSyncRef.current < MIN_GAP_MS) return;
+                  lastAutoSyncRef.current = Date.now();
+                  if (autoSyncRef.current) autoSyncRef.current({ forceRescan: false, silent: true });
+              };
+              const firstTry = setTimeout(tryAutoSync, 3000);
+              const iv = setInterval(tryAutoSync, 5 * 60 * 1000);
+              document.addEventListener('visibilitychange', tryAutoSync);
+              return () => {
+                  clearTimeout(firstTry);
+                  clearInterval(iv);
+                  document.removeEventListener('visibilitychange', tryAutoSync);
+              };
+          }, [chessComUser, view, showOnboarding]);
 
           // INITIALISATION DE FIREBASE ET STOCKFISH
           useEffect(() => {
@@ -2534,6 +2701,7 @@
                 }
 
                 let database = null;
+                let waitedForFirebaseMs = 0;
                 const checkFirebase = setInterval(async () => {
                     if (window.FirebaseLib) {
                         clearInterval(checkFirebase);
@@ -2549,12 +2717,24 @@
                             console.error("Erreur Firebase.", err);
                         }
                         setIsResourcesLoaded(true);
+                    } else {
+                        // Firebase injoignable (hors ligne, réseau filtré, navigateur restrictif...) :
+                        // on démarre quand même après 4 s, sans classement en ligne. Le reste de l'appli
+                        // fonctionne en local. Si Firebase arrive plus tard, la connexion se fait alors.
+                        waitedForFirebaseMs += 100;
+                        if (waitedForFirebaseMs === 4000) {
+                            console.warn('Firebase indisponible : démarrage sans classement en ligne.');
+                            setIsResourcesLoaded(true);
+                        }
+                        if (waitedForFirebaseMs >= 120000) clearInterval(checkFirebase);
                     }
                 }, 100);
 
                 try {
-                    const blob = new Blob(["importScripts('https://cdnjs.cloudflare.com/ajax/libs/stockfish.js/10.0.2/stockfish.js');"], {type: 'application/javascript'});
-                    const worker = new Worker(URL.createObjectURL(blob));
+                    // Stockfish 19 (WebAssembly), avec repli automatique sur Stockfish 10
+                    const eng = await createStockfishWorker();
+                    const worker = eng.worker;
+                    setEngineName(eng.engine);
                     worker.onmessage = (e) => {
                         const line = e.data;
                         if (typeof line === 'string' && line.startsWith('info depth') && line.includes('score') && line.includes(' pv ')) {
@@ -2589,7 +2769,6 @@
                             }
                         }
                     };
-                    worker.postMessage('uci');
                     setEngineWorker(worker);
                 } catch (err) {
                     console.error("Erreur Stockfish", err);
@@ -3134,7 +3313,8 @@
               const puzzles = pickCustomPuzzles(allDbs, {
                   targetElo: targetWpElo,
                   spread: 180,
-                  count: count
+                  count: count,
+                  excludeIds: ratedState.seenIds || []
               });
 
               setWoodpeckerPuzzles(puzzles);
@@ -3423,6 +3603,11 @@
 
             // LOGIQUE NORMALE DU PUZZLE
             const expectedUci = currentLine[historyIndex];
+            // Gaffes Chess.com : tout coup de la liste "okMoves" (aussi bon que celui du moteur) est accepté
+            const puzForCheck = gameMode === 'woodpecker' ? woodpeckerPuzzles[currentPuzzleIdx] : dailyPuzzles[currentPuzzleIdx];
+            const acceptedUcis = (puzForCheck?.id?.startsWith('cc_') && Array.isArray(puzForCheck.okMoves) && puzForCheck.okMoves.length > 0 && historyIndex === 1)
+                ? puzForCheck.okMoves
+                : [expectedUci];
 
             const moveAttempt = game.move({ from: fromAlg, to: toAlg, promotion: 'q' });
             if (moveAttempt === null) { setSelectedSquare(null); return; }
@@ -3430,7 +3615,7 @@
             if (viaDrag) setSlideAnim(null);
             else triggerSlide(fromAlg, toAlg);
 
-            if (fromAlg === expectedUci.substring(0, 2) && toAlg === expectedUci.substring(2, 4)) {
+            if (acceptedUcis.some(u => fromAlg === u.substring(0, 2) && toAlg === u.substring(2, 4))) {
               if (game.in_check()) playSound('check');
               else if (moveAttempt.captured) playSound('capture');
               else playSound('move');
@@ -3993,7 +4178,7 @@
                   selector: '[data-tour="modes-list"]',
                   badge: 'Classé vs Libre',
                   title: 'Tous les modes d’entraînement',
-                  text: "Les 3 modes « Classé » font évoluer votre Elo tactique. Dépliez « Autres modes » pour accéder aux modes hors classement : Gaffes Chess.com, Pic Vert, Puzzle Rush et Survie."
+                  text: "Les 4 modes « Classé » font évoluer votre Elo tactique. Dépliez « Autres modes » pour accéder aux modes hors classement : Gaffes Chess.com, Puzzle Rush et Survie."
               },
               {
                   id: 'stats',
@@ -4286,7 +4471,7 @@
 
           // Ouvre automatiquement le volet si on revient d'un mode non classé
           useEffect(() => {
-              if (['chesscom', 'woodpecker', 'rush', 'survival'].includes(activeModeCard)) {
+              if (['chesscom', 'rush', 'survival'].includes(activeModeCard)) {
                   setShowOtherModes(true);
               }
           }, [activeModeCard]);
@@ -5226,13 +5411,16 @@
 
           const renderHome = () => {
               const weakList = getWeakestThemes();
-              const unmasteredCount = chessComPuzzles.filter(p => !p.mastered).length;
+              // Si une série existe, les compteurs reflètent la série (non réussies / total) ; sinon les gaffes non maîtrisées
+              const ccSeriesCounts = (chessComSession && chessComSession.puzzles?.length) ? getCcSeriesCounts(chessComSession) : null;
+              const unmasteredCount = ccSeriesCounts ? ccSeriesCounts.pending : chessComPuzzles.filter(p => !p.mastered).length;
+              const ccSeriesTotal = ccSeriesCounts ? ccSeriesCounts.total : unmasteredCount;
               const doneToday = routineConfig.lastCompletedDate === toDateString(new Date());
               const hasSavedCCUser = Boolean(cleanChessComUsername(chessComUser));
 
               const hasActiveRoutine = routineSession && routineSession.status === 'playing';
               const hasActiveThemes = themesSession && themesSession.status === 'playing';
-              const hasActiveCC = chessComSession && chessComSession.status === 'playing';
+              const hasActiveCC = Boolean(ccSeriesCounts); // une série de gaffes existe
 
               const hKey = getHistoryKey(selectedDate);
               const historyDay = history[hKey];
@@ -5298,12 +5486,12 @@
                       ranked: false,
                       desc: 'Corrigez les erreurs extraites de vos propres parties',
                       Icon: IconShield,
-                      badge: hasActiveCC ? 'En cours' : (unmasteredCount > 0 ? `${unmasteredCount} à corriger` : null)
+                      badge: unmasteredCount > 0 ? `${unmasteredCount} à corriger / ${ccSeriesTotal}` : null
                   },
                   {
                       key: 'woodpecker',
                       title: 'Méthode Pic Vert',
-					  ranked: false,
+					  ranked: true,
                       desc: 'Assimilation par répétition sur 7 cycles accélérés',
                       Icon: IconBird,
                       badge: woodpeckerState ? `Cycle ${woodpeckerState.currentCycle}` : null
@@ -5698,32 +5886,43 @@
                                                   <IconShield size={15} className="text-amber-400" /> Gaffes Chess.com
                                               </span>
                                               <span className="text-xs font-mono text-slate-400">
-                                                  {unmasteredCount} à corriger
+                                                  {unmasteredCount} à corriger / {ccSeriesTotal}
                                               </span>
                                           </div>
 
                                           {hasActiveCC ? (
                                               <div className="bg-slate-950/70 p-3.5 rounded-xl border border-slate-800 space-y-3">
-                                                  <div className="flex justify-between items-center text-xs">
-                                                      <span className="font-semibold text-slate-200">Session de correction en cours</span>
-                                                      <span className="font-mono text-slate-400">{(chessComSession.currentIndex || 0) + 1}/{chessComSession.puzzles?.length}</span>
+                                                  <div className="flex justify-between items-center text-[11px] text-slate-400">
+                                                      <span>Ma série de gaffes</span>
+                                                      <span className="font-mono">{ccSeriesCounts.solved} corrigée(s){ccSeriesCounts.failed > 0 ? ` · ${ccSeriesCounts.failed} ratée(s)` : ''}</span>
                                                   </div>
                                                   {renderMiniSquares(chessComSession.results)}
-                                                  <div className="flex gap-2">
-                                                      <button onClick={() => { setGameMode('chesscom'); resumeChessComSession(); }} className="flex-1 py-2.5 bg-amber-500 hover:bg-amber-400 text-slate-950 rounded-xl font-bold text-xs transition flex justify-center items-center gap-1.5">
-                                                          <IconPlay size={14} /> Reprendre
-                                                      </button>
-                                                      <button onClick={() => saveChessComSession(null)} className="py-2.5 px-3 bg-slate-900 hover:bg-slate-800 text-slate-400 rounded-xl font-semibold text-xs border border-slate-800 transition">
-                                                          Réinitialiser
-                                                      </button>
-                                                  </div>
+                                                  {unmasteredCount > 0 ? (
+                                                      <div className="flex gap-2">
+                                                          <button onClick={() => { setGameMode('chesscom'); startChessComSession(true); }} className="flex-1 py-2.5 bg-amber-500 hover:bg-amber-400 text-slate-950 rounded-xl font-bold text-xs transition flex justify-center items-center gap-1.5">
+                                                              <IconPlay size={14} /> Corriger mes gaffes ({unmasteredCount})
+                                                          </button>
+                                                          <button onClick={refreshChessComSeries} className="py-2.5 px-3 bg-slate-900 hover:bg-slate-800 text-slate-400 rounded-xl font-semibold text-xs border border-slate-800 transition">
+                                                              Actualiser
+                                                          </button>
+                                                      </div>
+                                                  ) : (
+                                                      <div className="space-y-2.5">
+                                                          <p className="text-xs text-slate-400 leading-relaxed">
+                                                              Toutes les gaffes de la série sont corrigées. « Actualiser » composera une nouvelle série avec vos prochaines gaffes.
+                                                          </p>
+                                                          <button onClick={refreshChessComSeries} className="w-full py-2.5 bg-slate-800 hover:bg-slate-700 text-slate-200 rounded-xl font-semibold text-xs border border-slate-700 transition">
+                                                              Actualiser
+                                                          </button>
+                                                      </div>
+                                                  )}
                                               </div>
                                           ) : unmasteredCount > 0 ? (
                                               <div className="space-y-3">
                                                   <div className="bg-slate-950/70 p-3.5 rounded-xl border border-slate-800 space-y-2.5">
                                                       <div className="flex justify-between items-center text-[11px] text-slate-400">
                                                           <span>Positions en attente</span>
-                                                          <span className="font-mono">{unmasteredCount} / {chessComPuzzles.length} total</span>
+                                                          <span className="font-mono">{unmasteredCount} à corriger / {ccSeriesTotal}</span>
                                                       </div>
                                                       {renderMiniSquares(Array(unmasteredCount).fill(null))}
                                                   </div>
@@ -5836,7 +6035,7 @@
                                                                       </span>
                                                                   </div>
                                                                   <p className="text-xs text-slate-400 mt-0.5 truncate">
-                                                                      Hors classement · Gaffes, Pic Vert, Rush, Survie
+                                                                      Hors classement · Gaffes, Rush, Survie
                                                                   </p>
                                                               </div>
                                                               <svg
@@ -6215,26 +6414,42 @@
                                                       <h2 className="text-xl font-bold text-slate-100 mt-0.5">Gaffes Chess.com</h2>
                                                   </div>
                                                   <span className="text-xs font-mono text-slate-400 shrink-0">
-                                                      {unmasteredCount} à corriger / {chessComPuzzles.length} total
+                                                      {unmasteredCount} à corriger / {ccSeriesTotal}
                                                   </span>
                                               </div>
 
                                               {hasActiveCC ? (
-                                                  <div className="bg-slate-950/70 p-4 rounded-xl border border-slate-800 space-y-4">
-                                                      <div className="flex justify-between items-center text-xs">
-                                                          <span className="font-semibold text-slate-200">Session de correction en cours</span>
-                                                          <span className="font-mono text-slate-400">{(chessComSession.currentIndex || 0) + 1}/{chessComSession.puzzles?.length}</span>
+                                                      <div className="bg-slate-950/70 p-4 rounded-xl border border-slate-800 space-y-4">
+                                                          <div className="flex justify-between items-center text-xs">
+                                                              <span className="font-semibold text-slate-200">Ma série de gaffes</span>
+                                                              <span className="font-mono text-slate-400">{ccSeriesCounts.solved} corrigée(s){ccSeriesCounts.failed > 0 ? ` · ${ccSeriesCounts.failed} ratée(s)` : ''}</span>
+                                                          </div>
+                                                          {renderMiniSquares(chessComSession.results)}
+                                                          {hasSavedCCUser && (
+                                                              <p className="text-[11px] text-slate-500 leading-relaxed">
+                                                                  Les gaffes de vos nouvelles parties sont ajoutées automatiquement à la suite de la série.
+                                                              </p>
+                                                          )}
+                                                          {unmasteredCount > 0 ? (
+                                                              <div className="flex flex-col sm:flex-row gap-2.5">
+                                                                  <button onClick={() => { setGameMode('chesscom'); startChessComSession(true); }} className="flex-1 py-3 bg-amber-500 hover:bg-amber-400 text-slate-950 rounded-xl font-bold text-sm transition flex justify-center items-center gap-2">
+                                                                      <IconPlay size={16} /> Corriger mes gaffes ({unmasteredCount})
+                                                                  </button>
+                                                                  <button onClick={refreshChessComSeries} className="py-3 px-4 bg-slate-900 hover:bg-slate-800 text-slate-400 hover:text-amber-300 rounded-xl font-semibold text-xs border border-slate-800 transition">
+                                                                      Actualiser
+                                                                  </button>
+                                                              </div>
+                                                          ) : (
+                                                              <div className="space-y-3">
+                                                                  <p className="text-xs text-slate-400 leading-relaxed">
+                                                                      Toutes les gaffes de la série sont corrigées. « Actualiser » composera une nouvelle série avec vos prochaines gaffes.
+                                                                  </p>
+                                                                  <button onClick={refreshChessComSeries} className="w-full py-3 bg-slate-800 hover:bg-slate-700 text-slate-200 rounded-xl font-semibold text-xs sm:text-sm border border-slate-700 transition">
+                                                                      Actualiser
+                                                                  </button>
+                                                              </div>
+                                                          )}
                                                       </div>
-                                                      {renderMiniSquares(chessComSession.results)}
-                                                      <div className="flex flex-col sm:flex-row gap-2.5">
-                                                          <button onClick={() => { setGameMode('chesscom'); resumeChessComSession(); }} className="flex-1 py-3 bg-amber-500 hover:bg-amber-400 text-slate-950 rounded-xl font-bold text-sm transition flex justify-center items-center gap-2">
-                                                              <IconPlay size={16} /> Reprendre la correction
-                                                          </button>
-                                                          <button onClick={() => saveChessComSession(null)} className="py-3 px-4 bg-slate-900 hover:bg-slate-800 text-slate-400 hover:text-rose-300 rounded-xl font-semibold text-xs border border-slate-800 transition">
-                                                              Réinitialiser
-                                                          </button>
-                                                      </div>
-                                                  </div>
                                               ) : unmasteredCount > 0 ? (
                                                   <div className="space-y-4">
                                                       <div className="bg-slate-950/70 p-4 rounded-xl border border-slate-800 space-y-2.5">
@@ -7827,10 +8042,13 @@
                                   <div className="text-3xl font-mono font-bold text-emerald-400">{solvedCount} <span className="text-lg text-slate-500">/ {totalCount}</span></div>
                                   {renderMiniSquares(sess?.results)}
                                   {gameMode === 'themes' && <p className="text-xs text-slate-400 pt-2">Elo Tactique : <strong className="font-mono text-amber-400">{ratedState.elo}</strong></p>}
+                                  {gameMode === 'chesscom' && solvedCount < totalCount && (
+                                      <p className="text-xs text-slate-400 pt-2">Les gaffes ratées restent dans votre série : relancez « Corriger mes gaffes » pour les retenter.</p>
+                                  )}
                               </div>
                               <button onClick={() => {
                                   if (gameMode === 'themes') { saveThemesSession(null); setHomeTab('modes'); setActiveModeCard('themes'); }
-                                  else { saveChessComSession(null); if (homeTab !== 'today') { setHomeTab('modes'); setActiveModeCard('chesscom'); } }
+                                  else { if (homeTab !== 'today') { setHomeTab('modes'); setActiveModeCard('chesscom'); } }
                                   setView('home');
                               }} className="w-full py-3.5 bg-amber-500 hover:bg-amber-400 text-slate-950 rounded-xl font-bold text-sm transition">
                                   Retour à l'accueil
@@ -8150,8 +8368,7 @@
 
                   if (gameMode === 'chesscom' && chessComSession) {
                       const nextIdx = currentPuzzleIdx + (puzzleState !== 'playing' ? 1 : 0);
-                      if (nextIdx >= (chessComSession.puzzles?.length || 1)) saveChessComSession(null);
-                      else saveChessComSession({ ...chessComSession, currentIndex: nextIdx });
+                      saveChessComSession({ ...chessComSession, currentIndex: Math.min(nextIdx, chessComSession.puzzles?.length || 0) });
                       if (homeTab !== 'today') { setHomeTab('modes'); setActiveModeCard('chesscom'); }
                       setView('home');
                       return;
@@ -8867,7 +9084,7 @@
                                   {!isAnalysisActive ? (
                                       <button onClick={toggleStockfishAnalysis} className="w-full py-1.5 text-xs font-semibold text-slate-300 hover:text-amber-400 flex items-center justify-center gap-2 transition">
                                           <IconCpu size={15} />
-                                          <span>Analyser la position avec Stockfish</span>
+                                          <span>Analyser la position avec {engineName || 'Stockfish'}</span>
                                           <span className="hidden lg:inline-block text-[10px] font-mono px-1.5 py-0.5 rounded bg-slate-950 border border-slate-800 text-slate-500">A</span>
                                       </button>
                                   ) : (
@@ -8903,6 +9120,7 @@
                                               <div className="font-mono text-xs text-slate-300 leading-relaxed break-words">
                                                   {analysis.pv || 'Calcul de la variante...'}
                                               </div>
+                                              {engineName && <div className="text-[10px] font-mono text-slate-600">{engineName}</div>}
                                           </div>
                                           <button onClick={toggleStockfishAnalysis} className="p-1 text-slate-500 hover:text-slate-200 rounded-lg hover:bg-slate-800 shrink-0">
                                               <IconX size={15} />
