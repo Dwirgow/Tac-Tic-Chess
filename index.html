@@ -1731,10 +1731,13 @@
               else localStorage.removeItem('tactic_themes_session');
           };
 
-          const saveChessComSession = (nextSess) => {
-              setChessComSession(nextSess);
-              if (nextSess) localStorage.setItem('tactic_chesscom_session', JSON.stringify(nextSess));
-              else localStorage.removeItem('tactic_chesscom_session');
+		  const saveChessComSession = (updaterOrVal) => {
+              setChessComSession(prev => {
+                  const nextSess = typeof updaterOrVal === 'function' ? updaterOrVal(prev) : updaterOrVal;
+                  if (nextSess) localStorage.setItem('tactic_chesscom_session', JSON.stringify(nextSess));
+                  else localStorage.removeItem('tactic_chesscom_session');
+                  return nextSess;
+              });
           };
 
           const lastOutcomeGuardRef = useRef({ key: '', ts: 0 });
@@ -2073,7 +2076,24 @@
           };
 
           // 4. ROUTINE QUOTIDIENNE GUIDÉE (4 ÉTAPES : ÉCHAUFFEMENT, CALCUL, FAIBLESSES, FINALES)
+          const isRoutineDoneToday = () => {
+              const todayStr = toDateString(new Date());
+              if (routineConfig?.lastCompletedDate === todayStr) return true;
+              try {
+                  const raw = localStorage.getItem('tactic_routine_meta');
+                  if (raw && JSON.parse(raw)?.lastCompletedDate === todayStr) return true;
+              } catch (e) {}
+              return false;
+          };
+
           const startGuidedRoutine = async () => {
+              if (isRoutineDoneToday()) {
+                  setView('home');
+                  setHomeTab('modes');
+                  setActiveModeCard('themes');
+                  setGameMode('themes');
+                  return;
+              }
               const allDbs = await loadAllDatabases();
               const isLong = routineConfig.duration === 45;
               const calcCount = isLong ? 7 : 5;
@@ -2370,27 +2390,57 @@
           //   top     : [{ move, cp }, ...] les `multiPv` meilleurs coups (cp du point de vue des blancs)
           // Le moteur est TOUJOURS resynchronisé avant la recherche (stop + isready) pour ne jamais lire le
           // résultat tardif d'une analyse précédente (cause d'évaluations décalées d'une position à l'autre).
-          const evalPositionWithWorker = (worker, fen, depth = 10, multiPv = 1) => {
+          const evalPositionWithWorker = (worker, fen, depth = 14, multiPv = 1, softMs = 6000) => {
               return new Promise((resolve) => {
                   const isWhite = fen.split(' ')[1] === 'w';
-                  const lines = {};
+                  const byDepth = {};
+                  const latestLines = {};
                   let bestMove = null;
                   let phase = 'sync';
                   let softTimer = null;
                   let hardTimer = null;
-                  const SOFT_MS = 6000;
 
                   const finish = () => {
                       clearTimeout(softTimer);
                       clearTimeout(hardTimer);
                       worker.removeEventListener('message', onMsg);
-                      const idxs = Object.keys(lines).map(Number).sort((a, b) => a - b);
-                      const top = idxs.map(k => ({ move: lines[k].pv.split(' ')[0], cp: lines[k].cp }));
+                      if (multiPv > 1) {
+                          try { worker.postMessage('setoption name MultiPV value 1'); } catch (e) {}
+                      }
+
+                      // Prend la profondeur la plus haute où toutes les variantes ont été évaluées ensemble
+                      const depths = Object.keys(byDepth).map(Number).sort((a, b) => b - a);
+                      let chosenLines = latestLines;
+                      let resolvedDepth = 0;
+
+                      if (depths.length > 0) {
+                          const maxWidth = Math.max(...depths.map(d => Object.keys(byDepth[d]).length));
+                          const targetWidth = multiPv > 1 ? Math.min(multiPv, maxWidth) : 1;
+                          const consistentDepth = depths.find(d => Object.keys(byDepth[d]).length >= targetWidth && byDepth[d][1]);
+                          const pickD = consistentDepth !== undefined ? consistentDepth : depths[0];
+                          chosenLines = byDepth[pickD];
+                          resolvedDepth = pickD;
+                      }
+
+                      const idxs = Object.keys(chosenLines).map(Number).sort((a, b) => a - b);
+                      const top = idxs
+                          .map(k => ({
+                              move: (chosenLines[k].pv || '').split(/\s+/)[0],
+                              cp: chosenLines[k].cp,
+                              pv: chosenLines[k].pv
+                          }))
+                          .filter(item => Boolean(item.move));
+
+                      const primary = chosenLines[1] || (idxs.length ? chosenLines[idxs[0]] : null);
+                      const finalBest = (multiPv > 1 && top.length > 0)
+                          ? top[0].move
+                          : (bestMove || (top.length ? top[0].move : null));
+
                       resolve({
-                          cp: top.length ? top[0].cp : 0,
-                          pv: lines[1] ? lines[1].pv : '',
-                          bestMove,
-                          depth: idxs.length ? Math.min(...idxs.map(k => lines[k].depth)) : 0,
+                          cp: primary ? primary.cp : 0,
+                          pv: primary ? primary.pv : '',
+                          bestMove: finalBest,
+                          depth: resolvedDepth,
                           top
                       });
                   };
@@ -2399,21 +2449,18 @@
                       const line = e.data;
                       if (typeof line !== 'string') return;
 
-                      // Phase 1 : on ignore tout (y compris un éventuel "bestmove" tardif) jusqu'à "readyok"
                       if (phase === 'sync') {
                           if (line.startsWith('readyok')) {
                               phase = 'search';
                               worker.postMessage(`setoption name MultiPV value ${multiPv}`);
                               worker.postMessage(`position fen ${fen}`);
                               worker.postMessage(`go depth ${depth}`);
-                              // Délai dépassé : on demande l'arrêt et on ATTEND quand même le "bestmove"
-                              softTimer = setTimeout(() => worker.postMessage('stop'), SOFT_MS);
-                              hardTimer = setTimeout(finish, SOFT_MS + 8000);
+                              softTimer = setTimeout(() => worker.postMessage('stop'), softMs);
+                              hardTimer = setTimeout(finish, softMs + 8000);
                           }
                           return;
                       }
 
-                      // Phase 2 : lecture de la recherche
                       if (line.startsWith('info') && line.includes(' score ') && line.includes(' pv ')) {
                           if (line.includes('lowerbound') || line.includes('upperbound')) return;
                           const idx = parseInt((line.match(/ multipv (\d+)/) || [0, '1'])[1], 10);
@@ -2424,7 +2471,10 @@
                           if (cpM) v = parseInt(cpM[1], 10);
                           else if (mateM) v = parseInt(mateM[1], 10) > 0 ? 1200 : -1200;
                           else return;
-                          lines[idx] = { cp: isWhite ? v : -v, pv: line.split(' pv ')[1].trim(), depth: d };
+                          const entry = { cp: isWhite ? v : -v, pv: line.split(' pv ')[1].trim(), depth: d };
+                          latestLines[idx] = entry;
+                          if (!byDepth[d]) byDepth[d] = {};
+                          byDepth[d][idx] = entry;
                       } else if (line.startsWith('bestmove')) {
                           const parts = line.split(' ');
                           bestMove = parts[1] && parts[1] !== '(none)' ? parts[1] : null;
@@ -2465,117 +2515,221 @@
               }
           };
 
+          const isSyncingChessComRef = useRef(false);
+          const autoNoticeTimerRef = useRef(null);
+
           const syncAndAnalyzeChessCom = async (opts = {}) => {
-              const {
+              let {
                   forceRescan = false,
                   customUser = null,
                   customStyle = null,
                   calibrateNow = false,
                   prefetchedStats = null,
-                  silent = false // true = mise à jour automatique (messages discrets)
+                  silent = false
               } = opts;
+
+              // Remplace automatiquement une seule fois les anciennes gaffes générées par Stockfish 10
+              const needsSf19Migration = !localStorage.getItem('tactic_cc_sf19_v2');
+              if (needsSf19Migration) {
+                  forceRescan = true;
+              }
 
               const cleanUser = cleanChessComUsername(customUser !== null ? customUser : chessComUser);
               const activeStyle = customStyle || playStylePref || 'rapid';
-              if (!cleanUser || scanStatus.scanning) return;
+              if (!cleanUser || isSyncingChessComRef.current || !navigator.onLine) return 0;
+
+              isSyncingChessComRef.current = true;
+              const lastSyncKey = `tactic_cc_last_sync_${cleanUser}`;
+              const savedLastEndTime = forceRescan ? 0 : (parseInt(localStorage.getItem(lastSyncKey) || '0', 10) || 0);
 
               setChessComUser(cleanUser);
               localStorage.setItem('tactic_chesscom_user', cleanUser);
               setPlayStylePref(activeStyle);
               localStorage.setItem('tactic_play_style', activeStyle);
-              setScanStatus({ scanning: true, text: silent ? 'Mise à jour automatique de vos gaffes...' : 'Connexion à Chess.com...', progress: 6 });
+
+              if (!silent) {
+                  setScanStatus({ scanning: true, text: 'Connexion à Chess.com...', progress: 6, autoNotice: false });
+              }
 
               let tempWorker = null;
               try {
+                  // En mode silencieux, on vérifie d'abord s'il y a de nouvelles parties avant d'interroger /stats ou de lancer Stockfish
                   let extractedStats = prefetchedStats;
-                  if (!extractedStats) {
-                      const st = await fetchChessComJson(`https://api.chess.com/pub/player/${encodeURIComponent(cleanUser)}/stats`);
-                      extractedStats = {
-                          rapid: st.chess_rapid?.last?.rating || null,
-                          blitz: st.chess_blitz?.last?.rating || null,
-                          bullet: st.chess_bullet?.last?.rating || null
-                      };
+                  if (!extractedStats && (!silent || !chessComStats)) {
+                      try {
+                          const st = await fetchChessComJson(`https://api.chess.com/pub/player/${encodeURIComponent(cleanUser)}/stats`);
+                          extractedStats = extractChessComStats(st);
+                          setChessComStats(extractedStats);
+                          localStorage.setItem('tactic_chesscom_stats', JSON.stringify(extractedStats));
+                          const refElo = getPreferredEloFromStats(extractedStats, activeStyle);
+                          if (refElo) applyChessComCalibration(refElo, calibrateNow);
+                      } catch (e) {
+                          if (!silent) throw e;
+                      }
+                  } else if (extractedStats) {
+                      setChessComStats(extractedStats);
+                      localStorage.setItem('tactic_chesscom_stats', JSON.stringify(extractedStats));
+                      const refElo = getPreferredEloFromStats(extractedStats, activeStyle);
+                      if (refElo) applyChessComCalibration(refElo, calibrateNow);
                   }
-                  setChessComStats(extractedStats);
-                  localStorage.setItem('tactic_chesscom_stats', JSON.stringify(extractedStats));
-                  const refElo = getPreferredEloFromStats(extractedStats, activeStyle);
-                  if (refElo) applyChessComCalibration(refElo, calibrateNow);
 
                   const archData = await fetchChessComJson(`https://api.chess.com/pub/player/${encodeURIComponent(cleanUser)}/games/archives`);
                   const archives = archData.archives || [];
-                  if (archives.length === 0) throw new Error("Aucune partie publique trouvée sur ce compte.");
-
-                  // Quotas exacts : 6 Rapides, 6 Blitz, ou 3 Rapides + 3 Blitz
-                  const needRapid = activeStyle === 'rapid' ? 6 : (activeStyle === 'both' ? 3 : 0);
-                  const needBlitz = activeStyle === 'blitz' ? 6 : (activeStyle === 'both' ? 3 : 0);
-
-                  let rapidGames = [];
-                  let blitzGames = [];
-                  const minIdx = Math.max(0, archives.length - 6);
-
-                  for (let idx = archives.length - 1; idx >= minIdx; idx--) {
-                      if (rapidGames.length >= needRapid && blitzGames.length >= needBlitz) break;
-                      if (idx < archives.length - 1) await new Promise(r => setTimeout(r, 150));
-
-                      setScanStatus({
-                          scanning: true,
-                          text: `Récupération des dernières parties (${getPlayStyleLabel(activeStyle)})...`,
-                          progress: 12
-                      });
-
-                      const gData = await fetchChessComJson(archives[idx]);
-                      const monthGames = [...(gData.games || [])]
-                          .filter(g => g.rules === 'chess' && g.pgn && (g.time_class === 'rapid' || g.time_class === 'blitz'))
-                          .sort((a, b) => (b.end_time || 0) - (a.end_time || 0));
-
-                      for (const g of monthGames) {
-                          if (g.time_class === 'rapid' && rapidGames.length < needRapid) {
-                              rapidGames.push(g);
-                          } else if (g.time_class === 'blitz' && blitzGames.length < needBlitz) {
-                              blitzGames.push(g);
-                          }
-                          if (rapidGames.length >= needRapid && blitzGames.length >= needBlitz) break;
-                      }
+                  if (archives.length === 0) {
+                      if (!silent) throw new Error("Aucune partie publique trouvée sur ce compte.");
+                      return 0;
                   }
 
-                  const selectedWindowGames = [...rapidGames, ...blitzGames].sort((a, b) => (b.end_time || 0) - (a.end_time || 0));
-
-                  if (selectedWindowGames.length === 0) {
-                      throw new Error(`Aucune partie "${getPlayStyleLabel(activeStyle)}" trouvée sur les 6 derniers mois.`);
-                  }
-
-                  // Ne scanne que les nouvelles parties non analysées
+                  const allowedClasses = activeStyle === 'rapid'
+                      ? ['rapid']
+                      : (activeStyle === 'blitz' ? ['blitz'] : ['rapid', 'blitz']);
                   const getGameKey = (g) => g.url || g.uuid || `${g.end_time}_${g.white?.username}_${g.black?.username}`;
                   const scannedSet = forceRescan ? new Set() : new Set(scannedGameKeys);
-                  const gamesToAnalyze = selectedWindowGames.filter(g => !scannedSet.has(getGameKey(g)));
 
-                  if (gamesToAnalyze.length === 0) {
-                      setScanStatus({
-                          scanning: false,
-                          text: silent ? '' : `Compte à jour : aucune nouvelle partie depuis ta dernière synchro (${selectedWindowGames.length} vérifiées).`,
-                          progress: 100
-                      });
-                      return;
+                  let gamesToAnalyze = [];
+                  let maxWindowEndTime = savedLastEndTime;
+
+                  if (!forceRescan && savedLastEndTime > 0) {
+                      // Mode incrémental : récupère toutes les parties jouées depuis la dernière partie synchronisée
+                      const newGames = [];
+                      const minIdx = Math.max(0, archives.length - 6);
+
+                      for (let idx = archives.length - 1; idx >= minIdx; idx--) {
+                          if (idx < archives.length - 1) await new Promise(r => setTimeout(r, 150));
+                          const gData = await fetchChessComJson(archives[idx]);
+                          const monthGames = [...(gData.games || [])]
+                              .filter(g => g.rules === 'chess' && g.pgn && allowedClasses.includes(g.time_class))
+                              .sort((a, b) => (b.end_time || 0) - (a.end_time || 0));
+
+                          let reachedPreviousSync = false;
+                          for (const g of monthGames) {
+                              const endT = g.end_time || 0;
+                              if (endT > maxWindowEndTime) maxWindowEndTime = endT;
+                              if (endT <= savedLastEndTime) {
+                                  reachedPreviousSync = true;
+                                  break;
+                              }
+                              if (!scannedSet.has(getGameKey(g))) {
+                                  newGames.push(g);
+                              }
+                          }
+                          // Dès qu'on croise une partie déjà couverte par la dernière synchro, inutile de charger les mois plus anciens
+                          if (reachedPreviousSync || newGames.length >= 15) break;
+                      }
+
+                      // Analyse dans l'ordre chronologique (max 12 nouvelles parties d'un coup pour garder l'appli fluide)
+                      gamesToAnalyze = newGames
+                          .sort((a, b) => (b.end_time || 0) - (a.end_time || 0))
+                          .slice(0, 12)
+                          .reverse();
+                  } else {
+                      // Première synchronisation ou Ré-analyse forcée : quotas initiaux (6 Rapides, 6 Blitz ou 3+3)
+                      const needRapid = activeStyle === 'rapid' ? 6 : (activeStyle === 'both' ? 3 : 0);
+                      const needBlitz = activeStyle === 'blitz' ? 6 : (activeStyle === 'both' ? 3 : 0);
+                      let rapidGames = [];
+                      let blitzGames = [];
+                      const minIdx = Math.max(0, archives.length - 6);
+
+                      for (let idx = archives.length - 1; idx >= minIdx; idx--) {
+                          if (rapidGames.length >= needRapid && blitzGames.length >= needBlitz) break;
+                          if (idx < archives.length - 1) await new Promise(r => setTimeout(r, 150));
+
+                          if (!silent) {
+                              setScanStatus({
+                                  scanning: true,
+                                  text: `Récupération des dernières parties (${getPlayStyleLabel(activeStyle)})...`,
+                                  progress: 12,
+                                  autoNotice: false
+                              });
+                          }
+
+                          const gData = await fetchChessComJson(archives[idx]);
+                          const monthGames = [...(gData.games || [])]
+                              .filter(g => g.rules === 'chess' && g.pgn && (g.time_class === 'rapid' || g.time_class === 'blitz'))
+                              .sort((a, b) => (b.end_time || 0) - (a.end_time || 0));
+
+                          for (const g of monthGames) {
+                              if (g.time_class === 'rapid' && rapidGames.length < needRapid) rapidGames.push(g);
+                              else if (g.time_class === 'blitz' && blitzGames.length < needBlitz) blitzGames.push(g);
+                              if (rapidGames.length >= needRapid && blitzGames.length >= needBlitz) break;
+                          }
+                      }
+
+                      const selectedWindowGames = [...rapidGames, ...blitzGames].sort((a, b) => (b.end_time || 0) - (a.end_time || 0));
+                      if (selectedWindowGames.length === 0) {
+                          if (!silent) throw new Error(`Aucune partie "${getPlayStyleLabel(activeStyle)}" trouvée sur les 6 derniers mois.`);
+                          return 0;
+                      }
+                      for (const g of selectedWindowGames) {
+                          if ((g.end_time || 0) > maxWindowEndTime) maxWindowEndTime = g.end_time || 0;
+                      }
+                      gamesToAnalyze = selectedWindowGames
+                          .filter(g => !scannedSet.has(getGameKey(g)))
+                          .reverse();
                   }
 
-                  setScanStatus({ scanning: true, text: silent ? 'Mise à jour automatique de vos gaffes...' : 'Démarrage du moteur d\'analyse...', progress: 7 });
+                  if (gamesToAnalyze.length === 0) {
+                      if (maxWindowEndTime > savedLastEndTime) {
+                          localStorage.setItem(lastSyncKey, String(maxWindowEndTime));
+                      }
+                      if (!silent) {
+                          setScanStatus({
+                              scanning: false,
+                              text: 'Compte à jour : aucune nouvelle partie depuis votre dernière synchronisation.',
+                              progress: 100,
+                              autoNotice: false
+                          });
+                      }
+                      return 0;
+                  }
+
+                  // Une ou plusieurs nouvelles parties ont été détectées : on met aussi à jour les stats Chess.com si on était en mode silencieux
+                  if (silent && !extractedStats) {
+                      fetchChessComJson(`https://api.chess.com/pub/player/${encodeURIComponent(cleanUser)}/stats`)
+                          .then(st => {
+                              const s = extractChessComStats(st);
+                              setChessComStats(s);
+                              localStorage.setItem('tactic_chesscom_stats', JSON.stringify(s));
+                          })
+                          .catch(() => {});
+                  }
+
+                  if (autoNoticeTimerRef.current) clearTimeout(autoNoticeTimerRef.current);
+                  setScanStatus({
+                      scanning: true,
+                      text: `${gamesToAnalyze.length} nouvelle(s) partie(s) détectée(s) — démarrage de Stockfish...`,
+                      progress: 10,
+                      autoNotice: false
+                  });
+
                   const eng = await createStockfishWorker();
                   tempWorker = eng.worker;
-                  // Moteur récent = analyse plus profonde (donc plus fiable) dans un temps comparable
-                  const CC_DEPTH = (eng.engine && !eng.engine.includes('10')) ? 14 : 10;
-                  const CC_DEPTH_MULTI = CC_DEPTH - 2; // liste des coups acceptables (plusieurs variantes)
+                  const isModernSf = Boolean(eng.engine && !eng.engine.includes('10'));
+                  const CC_DEPTH = isModernSf ? 14 : 10;         // tri rapide des coups de la partie
+                  const CC_CONFIRM_DEPTH = isModernSf ? 17 : 12; // confirmation haute profondeur de chaque gaffe
+                  const CC_MIN_DEPTH = 10;
+                  const CC_MAX_ALREADY_LOST = -220;              // écarte toute position déjà perdante (garantit jamais sous -3,0 pts)
+                  const CC_OK_TOLERANCE = 65;                    // accepte tout coup à moins de 0,65 pion du meilleur
 
-                  const newBlunders = [];
-                  // Réglages de la détection (à ajuster si besoin)
-                  const CC_MIN_DEPTH = 8;          // profondeur minimale pour qu'une analyse soit jugée fiable
-                  const CC_MAX_ALREADY_LOST = -150; // position déjà plus mauvaise que -1,5 pion : ignorée
-                  const CC_OK_TOLERANCE = 60;      // un coup à moins de 0,6 pion du meilleur est accepté
-                  const newlyScannedKeys = [];
+                  if (forceRescan) {
+                      localStorage.removeItem(lastSyncKey);
+                      saveChessComSession(null);
+                      setScannedGameKeys([]);
+                      localStorage.setItem('tactic_cc_scanned_games', JSON.stringify([]));
+                      setChessComPuzzles([]);
+                      localStorage.setItem('tactic_chesscom_puzzles', JSON.stringify([]));
+                  }
+
+                  let totalNewBlunders = 0;
 
                   for (let gIdx = 0; gIdx < gamesToAnalyze.length; gIdx++) {
                       const g = gamesToAnalyze[gIdx];
+                      const gKey = getGameKey(g);
                       const isBlitz = g.time_class === 'blitz';
                       const cadenceLabel = isBlitz ? 'Blitz' : 'Rapide';
+
+                      // Réinitialise la table de hachage Stockfish entre deux parties
+                      tempWorker.postMessage('ucinewgame');
 
                       const isUserWhite = g.white?.username?.toLowerCase() === cleanUser;
                       const userColor = isUserWhite ? 'w' : 'b';
@@ -2584,103 +2738,139 @@
                       const userRating = (isUserWhite ? g.white?.rating : g.black?.rating) || ratedState.elo || 1900;
                       const plies = extractPliesFromChessComPgn(g.pgn);
 
-                      let gameBlundersCount = 0;
+                      const gameBlunders = [];
                       const maxPlies = Math.min(plies.length - 1, isBlitz ? 68 : 76);
 
                       for (let i = 12; i < maxPlies; i++) {
-                          if (plies[i].turn !== userColor || gameBlundersCount >= 3) continue;
-                          // En Blitz, ignore les coups joués avec moins de 12s à la pendule (zeitnot pur)
+                          if (plies[i].turn !== userColor || gameBlunders.length >= 3) continue;
                           if (isBlitz && plies[i].clkAfter !== null && plies[i].clkAfter < 12) continue;
 
-                          const pct = Math.round(((gIdx + (i / Math.max(1, maxPlies))) / gamesToAnalyze.length) * 84) + 14;
+                          const pct = Math.round(((gIdx + (i / Math.max(1, maxPlies))) / gamesToAnalyze.length) * 86) + 12;
                           setScanStatus({
                               scanning: true,
-                              text: `[${cadenceLabel}] Nouvelle partie ${gIdx + 1}/${gamesToAnalyze.length} vs ${oppName} (coup ${Math.floor(i / 2) + 1})...`,
-                              progress: pct
+                              text: `[${cadenceLabel}] Partie ${gIdx + 1}/${gamesToAnalyze.length} vs ${oppName} (coup ${Math.floor(i / 2) + 1})...`,
+                              progress: pct,
+                              autoNotice: false
                           });
 
-                          const beforeEval = await evalPositionWithWorker(tempWorker, plies[i].fenBefore, CC_DEPTH);
+                          const beforeEval = await evalPositionWithWorker(tempWorker, plies[i].fenBefore, CC_DEPTH, 1, 5000);
                           if (!beforeEval.bestMove || beforeEval.bestMove === plies[i].moveUci) continue;
-                          // Analyse interrompue trop tôt (délai dépassé) : résultat peu fiable, on ignore la position
                           if (beforeEval.depth < CC_MIN_DEPTH) continue;
 
                           const sgn = userColor === 'w' ? 1 : -1;
                           const userScoreBefore = sgn * beforeEval.cp;
-                          // Position déjà (presque) perdue : aucun intérêt de chercher "le meilleur coup"
                           if (userScoreBefore < CC_MAX_ALREADY_LOST) continue;
 
-                          const afterEval = await evalPositionWithWorker(tempWorker, plies[i].fenAfter, CC_DEPTH);
+                          const afterEval = await evalPositionWithWorker(tempWorker, plies[i].fenAfter, CC_DEPTH, 1, 5000);
                           if (afterEval.depth < CC_MIN_DEPTH) continue;
                           const userScoreAfter = sgn * afterEval.cp;
                           const drop = userScoreBefore - userScoreAfter;
 
                           if (drop >= 180 && userScoreAfter < 380) {
-                              // Liste des coups acceptables : ceux qui restent à moins de CC_OK_TOLERANCE cp du meilleur
-                              // (évite de refuser un coup aussi bon que celui du moteur)
-                              const multi = await evalPositionWithWorker(tempWorker, plies[i].fenBefore, CC_DEPTH_MULTI, 10);
-                              let okMoves = [beforeEval.bestMove];
-                              if (multi.depth >= CC_MIN_DEPTH && multi.top.length > 0) {
-                                  const refScore = sgn * multi.top[0].cp;
-                                  okMoves = multi.top
-                                      .filter(l => sgn * l.cp >= refScore - CC_OK_TOLERANCE && l.move !== plies[i].moveUci)
-                                      .map(l => l.move);
-                                  if (!okMoves.includes(beforeEval.bestMove)) okMoves.unshift(beforeEval.bestMove);
-                              }
-                              const puzId = `cc_${(g.uuid || g.end_time || gIdx)}_${i}`;
-                              const bestSan = formatPV(plies[i].fenBefore, beforeEval.bestMove);
-                              const pvLine = formatPV(plies[i].fenBefore, beforeEval.pv || beforeEval.bestMove);
-                              const autoThemes = i > 56 ? ['endgame'] : [];
+                              // Confirmation profonde à profondeur 17 sur les 5 meilleurs coups
+                              const deepBefore = await evalPositionWithWorker(tempWorker, plies[i].fenBefore, CC_CONFIRM_DEPTH, 5, 10000);
+                              if (deepBefore.depth < CC_MIN_DEPTH || !deepBefore.bestMove) continue;
+                              if (deepBefore.bestMove === plies[i].moveUci) continue;
 
-                             const playedSanFr = toFrenchSAN(plies[i].moveSan);
-                              newBlunders.push({
+                              const deepScoreBefore = sgn * deepBefore.cp;
+                              // Si à profondeur 17 la position était en réalité déjà perdante, on l'ignore
+                              if (deepScoreBefore < CC_MAX_ALREADY_LOST) continue;
+
+                              const trueDrop = deepScoreBefore - userScoreAfter;
+                              if (trueDrop < 180) continue;
+
+                              const confirmedBest = deepBefore.bestMove;
+                              const refScore = deepBefore.top.length > 0 ? (sgn * deepBefore.top[0].cp) : deepScoreBefore;
+                              let okMoves = deepBefore.top
+                                  .filter(l => (sgn * l.cp) >= refScore - CC_OK_TOLERANCE && l.move !== plies[i].moveUci)
+                                  .map(l => l.move);
+                              if (!okMoves.includes(confirmedBest)) okMoves.unshift(confirmedBest);
+
+                              const puzId = `cc_${(g.uuid || g.end_time || gIdx)}_${i}`;
+                              const bestSan = formatPV(plies[i].fenBefore, confirmedBest);
+                              const pvLine = formatPV(plies[i].fenBefore, deepBefore.pv || confirmedBest);
+                              const autoThemes = i > 56 ? ['endgame'] : [];
+                              const playedSanFr = toFrenchSAN(plies[i].moveSan);
+
+                              gameBlunders.push({
                                   id: puzId,
-                                  gameKey: getGameKey(g),
+                                  gameKey: gKey,
                                   gameHeader: `[${cadenceLabel}] vs ${oppName} (${oppRating})`,
                                   playedUci: plies[i].moveUci,
                                   playedSan: playedSanFr,
                                   elo: userRating,
                                   fen: plies[i - 1].fenBefore,
-                                  moves: [plies[i - 1].moveUci, beforeEval.bestMove],
+                                  moves: [plies[i - 1].moveUci, confirmedBest],
                                   okMoves: okMoves,
                                   color: userColor,
                                   themes: autoThemes,
                                   mastered: false,
-                                  explanation: `[${cadenceLabel}] vs ${oppName} (${oppRating}) | -${(drop / 100).toFixed(1)} pts\nJoué : ${playedSanFr} — Meilleur : ${bestSan} (${pvLine})`
+                                  explanation: `[${cadenceLabel}] vs ${oppName} (${oppRating}) | -${(trueDrop / 100).toFixed(1)} pts\nJoué : ${playedSanFr} — Meilleur : ${bestSan} (${pvLine})`
                               });
-                              gameBlundersCount++;
                           }
                       }
-                      newlyScannedKeys.push(getGameKey(g));
+
+                      totalNewBlunders += gameBlunders.length;
+
+                      setScannedGameKeys(prev => {
+                          const mergedKeys = Array.from(new Set([...prev, gKey])).slice(-300);
+                          localStorage.setItem('tactic_cc_scanned_games', JSON.stringify(mergedKeys));
+                          return mergedKeys;
+                      });
+
+                      const prevSavedTs = parseInt(localStorage.getItem(lastSyncKey) || '0', 10) || 0;
+                      if ((g.end_time || 0) > prevSavedTs) {
+                          localStorage.setItem(lastSyncKey, String(g.end_time));
+                      }
+
+                      if (gameBlunders.length > 0) {
+                          setChessComPuzzles(prev => {
+                              const map = new Map();
+                              prev.forEach(p => map.set(p.id, p));
+                              gameBlunders.forEach(p => { if (!map.has(p.id)) map.set(p.id, p); });
+                              const merged = Array.from(map.values());
+                              localStorage.setItem('tactic_chesscom_puzzles', JSON.stringify(merged));
+                              return merged;
+                          });
+                      }
                   }
 
-                  setScannedGameKeys(prev => {
-                      const base = forceRescan ? [] : prev;
-                      const mergedKeys = Array.from(new Set([...base, ...newlyScannedKeys])).slice(-200);
-                      localStorage.setItem('tactic_cc_scanned_games', JSON.stringify(mergedKeys));
-                      return mergedKeys;
-                  });
+                  if (isModernSf) {
+                      localStorage.setItem('tactic_cc_sf19_v2', 'true');
+                  }
 
-                  if (forceRescan) saveChessComSession(null);
-                  setChessComPuzzles(prev => {
-                      const map = new Map();
-                      (forceRescan ? [] : prev).forEach(p => map.set(p.id, p)); // « Ré-analyser » repart d'une liste propre
-                      newBlunders.forEach(p => { if (!map.has(p.id)) map.set(p.id, p); });
-                      const merged = Array.from(map.values());
-                      localStorage.setItem('tactic_chesscom_puzzles', JSON.stringify(merged));
-                      return merged;
-                  });
+                  const finalSavedTs = parseInt(localStorage.getItem(lastSyncKey) || '0', 10) || 0;
+                  if (maxWindowEndTime > finalSavedTs) {
+                      localStorage.setItem(lastSyncKey, String(maxWindowEndTime));
+                  }
+
+                  const summaryMsg = totalNewBlunders > 0
+                      ? `${gamesToAnalyze.length} nouvelle(s) partie(s) Chess.com analysée(s) : +${totalNewBlunders} gaffe(s) ajoutée(s) à votre série en cours !`
+                      : `${gamesToAnalyze.length} nouvelle(s) partie(s) Chess.com analysée(s) : aucune gaffe détectée !`;
 
                   setScanStatus({
                       scanning: false,
-                      text: silent
-                          ? (newBlunders.length > 0 ? `Mise à jour automatique : ${newBlunders.length} nouvelle(s) gaffe(s) ajoutée(s) à votre série.` : '')
-                          : `Synchro réussie : ${gamesToAnalyze.length} nouvelle(s) partie(s) analysée(s), ${newBlunders.length} gaffe(s) détectée(s) !`,
-                      progress: 100
+                      text: summaryMsg,
+                      progress: 100,
+                      autoNotice: true
                   });
+
+                  autoNoticeTimerRef.current = setTimeout(() => {
+                      setScanStatus(prev => prev.scanning ? prev : { ...prev, autoNotice: false });
+                  }, 7000);
+
+                  return gamesToAnalyze.length;
               } catch (err) {
-                  setScanStatus({ scanning: false, text: silent ? '' : `Erreur : ${err.message}`, progress: 0 });
+                  setScanStatus({
+                      scanning: false,
+                      text: silent ? '' : `Erreur : ${err.message}`,
+                      progress: 0,
+                      autoNotice: false
+                  });
+                  return 0;
               } finally {
                   if (tempWorker) tempWorker.terminate();
+                  isSyncingChessComRef.current = false;
               }
           };
 
@@ -2781,17 +2971,52 @@
               }
           };
 
-          // Synchronise et compacte la file de gaffes pour que les carrés complétés soient toujours à la suite (1, 2, 3...)
-          // La série reste identique tant que le joueur ne clique pas sur « Actualiser » :
-          // ici on se contente d'y AJOUTER les nouvelles gaffes détectées (à la suite) et de ranger les carrés.
+          // Synchronise automatiquement la série en cours avec toute nouvelle gaffe détectée
           useEffect(() => {
-              if (!chessComSession || !chessComSession.puzzles?.length) return;
-              if (view === 'playing' && gameMode === 'chesscom') return;
+              // 1. Si aucune série n'existe encore mais que des gaffes sont disponibles, on crée la série automatiquement
+              if (!chessComSession || !chessComSession.puzzles?.length) {
+                  const freshSeries = ccSeriesCreate(chessComPuzzles, Date.now().toString());
+                  if (freshSeries) {
+                      saveChessComSession(freshSeries);
+                  }
+                  return;
+              }
 
+              // 2. Si le joueur est déjà sur l'échiquier en train de corriger sa série, on ajoute les nouvelles gaffes tout à la fin sans perturber le coup en cours
+              if (view === 'playing' && gameMode === 'chesscom') {
+                  const known = new Set(chessComSession.puzzles.map(p => p.id));
+                  const fresh = (chessComPuzzles || []).filter(p => !p.mastered && !known.has(p.id));
+                  if (fresh.length > 0) {
+                      const added = interleaveChessComBlunders(fresh, `live_${chessComSession.puzzles.length}`);
+                      const nextPuzzles = [...chessComSession.puzzles, ...added];
+                      const baseResults = chessComSession.puzzles.map((_, i) => chessComSession.results?.[i] ?? null);
+                      const nextResults = [...baseResults, ...added.map(() => null)];
+                      saveChessComSession({
+                          ...chessComSession,
+                          status: 'playing',
+                          puzzles: nextPuzzles,
+                          results: nextResults
+                      });
+                      setDailyPuzzles(prev => {
+                          const prevIds = new Set((prev || []).map(p => p.id));
+                          const toAppend = added.filter(p => !prevIds.has(p.id));
+                          return toAppend.length > 0 ? [...prev, ...toAppend] : prev;
+                      });
+                  }
+                  return;
+              }
+
+              // 3. Hors échiquier : ajoute les nouvelles gaffes à la suite, garde les carrés joués en tête, et réactive la série si elle était terminée
               const synced = ccSeriesSync(chessComSession, chessComPuzzles);
-              if (synced.changed) {
+              const hasOpen = synced.results.some(r => r === null);
+              const nextStatus = (hasOpen && chessComSession.status === 'completed')
+                  ? 'playing'
+                  : chessComSession.status;
+
+              if (synced.changed || nextStatus !== chessComSession.status) {
                   saveChessComSession({
                       ...chessComSession,
+                      status: nextStatus,
                       puzzles: synced.puzzles,
                       results: synced.results,
                       currentIndex: synced.firstOpenIdx
@@ -2850,32 +3075,77 @@
               }
           };
 
-          // ===== MISE À JOUR AUTOMATIQUE DES GAFFES =====
-          // Une page web ne peut pas être « prévenue » d'une partie terminée sur Chess.com : on vérifie donc
-          // à l'ouverture, quand on revient sur l'appli, puis toutes les 5 minutes tant qu'elle reste ouverte.
+          // ===== MISE À JOUR AUTOMATIQUE DES GAFFES (LANCEMENT + RETOUR SUR L'APPLI + VEILLE 90s) =====
           const autoSyncRef = useRef(null);
           autoSyncRef.current = syncAndAnalyzeChessCom;
           const lastAutoSyncRef = useRef(0);
+          const delayedRecheckRef = useRef(null);
+
           useEffect(() => {
               if (showOnboarding) return;
-              if (!cleanChessComUsername(localStorage.getItem('tactic_chesscom_user') || '')) return;
-              const MIN_GAP_MS = 4 * 60 * 1000;
-              const tryAutoSync = () => {
-                  if (document.visibilityState !== 'visible') return;
-                  if (view === 'playing') return; // ne pas ralentir une correction en cours
-                  if (Date.now() - lastAutoSyncRef.current < MIN_GAP_MS) return;
-                  lastAutoSyncRef.current = Date.now();
-                  if (autoSyncRef.current) autoSyncRef.current({ forceRescan: false, silent: true });
+              const savedUser = cleanChessComUsername(chessComUser || localStorage.getItem('tactic_chesscom_user') || '');
+              if (!savedUser) return;
+
+              // Évite uniquement de lancer Stockfish pendant un compte à rebours rapide actif (Rush, Défi 5 min officiel, Échauffement)
+              const isTimedCountdownActive =
+                  view === 'playing' &&
+                  !isPaused &&
+                  (gameMode === 'rush' ||
+                   (gameMode === 'daily' && !isPracticeMode) ||
+                   (gameMode === 'routine' && routineSession?.phase === 1) ||
+                   (gameMode === 'woodpecker' && woodpeckerState?.currentCycle > 1));
+
+              const runAutoSync = async (reason = 'poll') => {
+                  if (document.hidden || document.visibilityState !== 'visible' || !navigator.onLine) return;
+                  if (isTimedCountdownActive || isSyncingChessComRef.current) return;
+
+                  const now = Date.now();
+                  const minGap = reason === 'launch' ? 0 : (reason === 'focus' ? 15000 : 80000);
+                  if (now - lastAutoSyncRef.current < minGap) return;
+
+                  lastAutoSyncRef.current = now;
+                  const analyzedCount = autoSyncRef.current
+                      ? await autoSyncRef.current({ forceRescan: false, silent: true })
+                      : 0;
+
+                  // Si vous revenez sur l'appli juste après un mat, Chess.com peut mettre 10-20s à publier le PGN : on revérifie une fois à +25s
+                  if (reason === 'focus' && analyzedCount === 0) {
+                      if (delayedRecheckRef.current) clearTimeout(delayedRecheckRef.current);
+                      delayedRecheckRef.current = setTimeout(() => {
+                          if (!document.hidden && document.visibilityState === 'visible' && !isSyncingChessComRef.current) {
+                              lastAutoSyncRef.current = Date.now();
+                              if (autoSyncRef.current) autoSyncRef.current({ forceRescan: false, silent: true });
+                          }
+                      }, 25000);
+                  }
               };
-              const firstTry = setTimeout(tryAutoSync, 3000);
-              const iv = setInterval(tryAutoSync, 5 * 60 * 1000);
-              document.addEventListener('visibilitychange', tryAutoSync);
+
+              const onReturnToApp = () => {
+                  if (!document.hidden && document.visibilityState === 'visible') {
+                      runAutoSync('focus');
+                  }
+              };
+
+              // 1. Vérification immédiate à l'ouverture de l'application (ou dès la fin d'un chrono)
+              const launchTimer = setTimeout(() => runAutoSync(lastAutoSyncRef.current === 0 ? 'launch' : 'focus'), 600);
+              // 2. Veille régulière toutes les 90 secondes tant que l'application reste ouverte
+              const pollInterval = setInterval(() => runAutoSync('poll'), 90000);
+
+              document.addEventListener('visibilitychange', onReturnToApp);
+              window.addEventListener('focus', onReturnToApp);
+              window.addEventListener('pageshow', onReturnToApp);
+              window.addEventListener('online', onReturnToApp);
+
               return () => {
-                  clearTimeout(firstTry);
-                  clearInterval(iv);
-                  document.removeEventListener('visibilitychange', tryAutoSync);
+                  clearTimeout(launchTimer);
+                  clearInterval(pollInterval);
+                  if (delayedRecheckRef.current) clearTimeout(delayedRecheckRef.current);
+                  document.removeEventListener('visibilitychange', onReturnToApp);
+                  window.removeEventListener('focus', onReturnToApp);
+                  window.removeEventListener('pageshow', onReturnToApp);
+                  window.removeEventListener('online', onReturnToApp);
               };
-          }, [chessComUser, view, showOnboarding]);
+          }, [chessComUser, view, isPaused, gameMode, isPracticeMode, routineSession?.phase, woodpeckerState?.currentCycle, showOnboarding]);
 
           // INITIALISATION DE FIREBASE ET STOCKFISH
           useEffect(() => {
@@ -3744,7 +4014,7 @@
               if (engineWorker) engineWorker.postMessage('stop');
               setIsPaused(true); setView('summary');
           };
-          const animateSolutionAndFail = (didMakeWrongMove) => {
+          const animateSolutionAndFail = (didMakeWrongMove, overrideLine = null) => {
             setIsPaused(true);
             setIsAnimating(true);
             setPuzzleState('failed');
@@ -3844,6 +4114,9 @@
             }
 
             // Ouvre automatiquement Stockfish lorsqu'un problème est raté
+            const lineToPlay = overrideLine || currentLine;
+            if (overrideLine) setCurrentLine(overrideLine);
+
             setIsAnalysisActive(true);
             setFlipped(false);
             setAnalysis({ eval: '...', pv: 'Démonstration de la solution...' });
@@ -3854,7 +4127,7 @@
               let tempIndex = historyIndex;
 
               const playNext = () => {
-                if (tempIndex >= currentLine.length) {
+                if (tempIndex >= lineToPlay.length) {
                   setHistoryIndex(tempIndex);
                   setMaxHistoryIndex(tempIndex);
                   initialMoveTimeout.current = setTimeout(() => {
@@ -3863,7 +4136,7 @@
                   }, 320);
                   return;
                 }
-                const nextUci = currentLine[tempIndex];
+                const nextUci = lineToPlay[tempIndex];
                 const m = game.move({ from: nextUci.substring(0, 2), to: nextUci.substring(2, 4), promotion: nextUci.length === 5 ? nextUci[4] : 'q' });
                 if (m) {
                     triggerSlide(nextUci.substring(0, 2), nextUci.substring(2, 4));
@@ -3924,12 +4197,12 @@
 
             // LOGIQUE NORMALE DU PUZZLE
             const expectedUci = currentLine[historyIndex];
-            // Gaffes Chess.com : tout coup de la liste "okMoves" (aussi bon que celui du moteur) est accepté
             const puzForCheck = gameMode === 'woodpecker' ? woodpeckerPuzzles[currentPuzzleIdx] : dailyPuzzles[currentPuzzleIdx];
             const acceptedUcis = (puzForCheck?.id?.startsWith('cc_') && Array.isArray(puzForCheck.okMoves) && puzForCheck.okMoves.length > 0 && historyIndex === 1)
                 ? puzForCheck.okMoves
                 : [expectedUci];
 
+            const fenBeforeMove = game.fen();
             const moveAttempt = game.move({ from: fromAlg, to: toAlg, promotion: 'q' });
             if (moveAttempt === null) { setSelectedSquare(null); return; }
 
@@ -3973,6 +4246,75 @@
                 }, 260);
               }
             } else {
+              const playedUci4 = fromAlg + toAlg;
+              const origBlunder4 = (puzForCheck?.playedUci || '').substring(0, 4);
+              const isCcPuzzle = Boolean(puzForCheck?.id?.startsWith('cc_') && historyIndex === 1);
+
+              // Un coup qui fait échec et mat est immédiatement gagnant
+              if (isCcPuzzle && game.in_checkmate()) {
+                  playSound('check');
+                  setWrongMoveSquare(null);
+                  setCurrentFen(game.fen());
+                  setSelectedSquare(null);
+                  setHistoryIndex(prev => prev + 1);
+                  setMaxHistoryIndex(prev => prev + 1);
+                  handlePuzzleEnd('solved');
+                  return;
+              }
+
+              // Vérification en direct par Stockfish 19 (profondeur 17) avant de refuser un coup sur une gaffe Chess.com
+              if (isCcPuzzle && engineWorker && playedUci4 !== origBlunder4) {
+                  const fenAfterMove = game.fen();
+                  const sgn = puzForCheck.color === 'w' ? 1 : -1;
+                  setIsAnimating(true);
+                  setCurrentFen(fenAfterMove);
+                  setSelectedSquare(null);
+
+                  (async () => {
+                      try {
+                          const evBefore = await evalPositionWithWorker(engineWorker, fenBeforeMove, 17, 1, 3500);
+                          let isAcceptedBySf19 = Boolean(
+                              evBefore.bestMove && evBefore.bestMove.substring(0, 4) === playedUci4
+                          );
+
+                          if (!isAcceptedBySf19 && evBefore.depth >= 10) {
+                              const evAfter = await evalPositionWithWorker(engineWorker, fenAfterMove, 16, 1, 3000);
+                              const bestScore = sgn * evBefore.cp;
+                              const userMoveScore = sgn * evAfter.cp;
+                              if ((bestScore - userMoveScore) <= 65 || (userMoveScore >= 350 && bestScore < 900)) {
+                                  isAcceptedBySf19 = true;
+                              }
+                          }
+
+                          if (isAcceptedBySf19) {
+                              if (game.in_check()) playSound('check');
+                              else if (moveAttempt.captured) playSound('capture');
+                              else playSound('move');
+
+                              setWrongMoveSquare(null);
+                              setHistoryIndex(prev => prev + 1);
+                              setMaxHistoryIndex(prev => prev + 1);
+                              setIsAnimating(false);
+                              handlePuzzleEnd('solved');
+                              return;
+                          }
+
+                          const updatedLine = (evBefore.bestMove && evBefore.bestMove !== currentLine[1])
+                              ? [currentLine[0], evBefore.bestMove]
+                              : null;
+
+                          playSound('fail');
+                          setWrongMoveSquare(toAlg);
+                          animateSolutionAndFail(true, updatedLine);
+                      } catch (err) {
+                          playSound('fail');
+                          setWrongMoveSquare(toAlg);
+                          animateSolutionAndFail(true);
+                      }
+                  })();
+                  return;
+              }
+
               playSound('fail');
               setWrongMoveSquare(toAlg);
               setCurrentFen(game.fen());
@@ -5739,7 +6081,7 @@
               const doneToday = routineConfig.lastCompletedDate === toDateString(new Date());
               const hasSavedCCUser = Boolean(cleanChessComUsername(chessComUser));
 
-              const hasActiveRoutine = routineSession && routineSession.status === 'playing';
+              const hasActiveRoutine = !doneToday && routineSession && routineSession.status === 'playing';
               const hasActiveThemes = themesSession && themesSession.status === 'playing';
               const hasActiveCC = Boolean(ccSeriesCounts); // une série de gaffes existe
 
@@ -5839,6 +6181,134 @@
                   .filter(([k, v]) => THEME_LABELS[k] && v.total >= 1)
                   .sort((a, b) => (a[1].solved / a[1].total) - (b[1].solved / b[1].total));
 
+              const renderRoutineCompletedCard = () => {
+                  const hasCompletedDetails = routineSession && routineSession.status === 'completed';
+                  const mainResults = hasCompletedDetails
+                      ? [
+                          ...(routineSession.calcResults || []),
+                          ...(routineSession.techResults || []),
+                          ...(routineSession.endgameResults || [])
+                      ]
+                      : [];
+                  const solvedMain = mainResults.filter(r => r === 'solved').length;
+                  const eloDelta = hasCompletedDetails && routineSession.eloStart != null && routineSession.eloEnd != null
+                      ? (routineSession.eloEnd - routineSession.eloStart)
+                      : null;
+
+                  const jumpToMode = (modeKey, isUnranked = false) => {
+                      if (isUnranked) setShowOtherModes(true);
+                      setActiveModeCard(modeKey);
+                      setGameMode(modeKey);
+                      setHomeTab('modes');
+                  };
+
+                  return (
+                      <div className="bg-slate-950/80 p-4 sm:p-5 rounded-xl border border-slate-800 space-y-4">
+                          <div className="p-3.5 rounded-xl bg-emerald-950/25 border border-emerald-500/30 flex items-start gap-3">
+                              <div className="w-8 h-8 rounded-lg bg-emerald-500/15 border border-emerald-500/30 flex items-center justify-center text-emerald-400 shrink-0 mt-0.5">
+                                  <IconCheck size={17} />
+                              </div>
+                              <div className="min-w-0 flex-1">
+                                  <div className="flex items-center justify-between gap-2">
+                                      <span className="text-sm font-bold text-slate-100">
+                                          Objectif du jour validé
+                                      </span>
+                                      {hasCompletedDetails && (
+                                          <span className="text-[11px] font-mono font-semibold text-emerald-400 shrink-0">
+                                              {routineSession.duration === 45 ? 'Format Long' : 'Format Court'}
+                                          </span>
+                                      )}
+                                  </div>
+                                  <p className="text-xs text-slate-400 mt-1 leading-relaxed">
+                                      Limité à <strong className="text-slate-200">1 série par jour</strong> (courte ou longue) pour varier votre entraînement. Prochaine séance Objectif disponible demain !
+                                  </p>
+                              </div>
+                          </div>
+
+                          {hasCompletedDetails && mainResults.length > 0 && (
+                              <div className="grid grid-cols-3 gap-2 text-center">
+                                  <div className="bg-slate-900 border border-slate-800 rounded-xl py-2 px-2">
+                                      <span className="text-[10px] uppercase text-slate-500 font-semibold block">Échauffement</span>
+                                      <span className="text-sm font-mono font-bold text-slate-100">{routineSession.warmupScore || 0}</span>
+                                  </div>
+                                  <div className="bg-slate-900 border border-slate-800 rounded-xl py-2 px-2">
+                                      <span className="text-[10px] uppercase text-slate-500 font-semibold block">Classés OK</span>
+                                      <span className="text-sm font-mono font-bold text-emerald-400">{solvedMain}/{mainResults.length}</span>
+                                  </div>
+                                  <div className="bg-slate-900 border border-slate-800 rounded-xl py-2 px-2">
+                                      <span className="text-[10px] uppercase text-slate-500 font-semibold block">Bilan Elo</span>
+                                      <span className={`text-sm font-mono font-bold ${eloDelta !== null && eloDelta >= 0 ? 'text-emerald-400' : 'text-rose-400'}`}>
+                                          {eloDelta === null ? `${ratedState.elo}` : (eloDelta >= 0 ? `+${eloDelta}` : eloDelta)}
+                                      </span>
+                                  </div>
+                              </div>
+                          )}
+
+                          <div className="space-y-2">
+                              <span className="text-[11px] font-semibold uppercase tracking-wider text-slate-400 block">
+                                  Continuer sur un autre mode
+                              </span>
+                              <div className="grid grid-cols-2 gap-2">
+                                  {!isCompleted && (
+                                      <button
+                                          type="button"
+                                          onClick={() => jumpToMode('daily', false)}
+                                          className="p-2.5 rounded-xl bg-slate-900 hover:bg-slate-800 border border-slate-800 text-left transition flex items-center gap-2.5"
+                                      >
+                                          <IconCalendar size={15} className="text-amber-400 shrink-0" />
+                                          <span className="text-xs font-semibold text-slate-200 truncate">Défi 5 minutes</span>
+                                      </button>
+                                  )}
+                                  <button
+                                      type="button"
+                                      onClick={() => jumpToMode('themes', false)}
+                                      className="p-2.5 rounded-xl bg-slate-900 hover:bg-slate-800 border border-slate-800 text-left transition flex items-center gap-2.5"
+                                  >
+                                      <IconLayers size={15} className="text-amber-400 shrink-0" />
+                                      <span className="text-xs font-semibold text-slate-200 truncate">Faiblesses</span>
+                                  </button>
+                                  {unmasteredCount > 0 && (
+                                      <button
+                                          type="button"
+                                          onClick={() => jumpToMode('chesscom', true)}
+                                          className="p-2.5 rounded-xl bg-slate-900 hover:bg-slate-800 border border-slate-800 text-left transition flex items-center gap-2.5"
+                                      >
+                                          <IconShield size={15} className="text-amber-400 shrink-0" />
+                                          <span className="text-xs font-semibold text-slate-200 truncate">Gaffes ({unmasteredCount})</span>
+                                      </button>
+                                  )}
+                                  <button
+                                      type="button"
+                                      onClick={() => jumpToMode('woodpecker', false)}
+                                      className="p-2.5 rounded-xl bg-slate-900 hover:bg-slate-800 border border-slate-800 text-left transition flex items-center gap-2.5"
+                                  >
+                                      <IconBird size={15} className="text-amber-400 shrink-0" />
+                                      <span className="text-xs font-semibold text-slate-200 truncate">Méthode Pic Vert</span>
+                                  </button>
+                                  <button
+                                      type="button"
+                                      onClick={() => jumpToMode('rush', true)}
+                                      className="p-2.5 rounded-xl bg-slate-900 hover:bg-slate-800 border border-slate-800 text-left transition flex items-center gap-2.5"
+                                  >
+                                      <IconClock size={15} className="text-amber-400 shrink-0" />
+                                      <span className="text-xs font-semibold text-slate-200 truncate">Puzzle Rush</span>
+                                  </button>
+                                  {!isCompletedSurv && (
+                                      <button
+                                          type="button"
+                                          onClick={() => jumpToMode('survival', true)}
+                                          className="p-2.5 rounded-xl bg-slate-900 hover:bg-slate-800 border border-slate-800 text-left transition flex items-center gap-2.5"
+                                      >
+                                          <IconFlame size={15} className="text-amber-400 shrink-0" />
+                                          <span className="text-xs font-semibold text-slate-200 truncate">Mode Survie</span>
+                                      </button>
+                                  )}
+                              </div>
+                          </div>
+                      </div>
+                  );
+              };
+
               return (
                   <div className="min-h-screen w-full bg-slate-950 bg-[radial-gradient(ellipse_at_top,_rgba(245,158,11,0.05),_transparent_55%)] text-slate-100 pb-16">
                       {/* BARRE SUPÉRIEURE ÉPURÉE */}
@@ -5920,11 +6390,15 @@
                               </nav>
                           </div>
 
-                          {scanStatus.scanning && (
+                          {(scanStatus.scanning || scanStatus.autoNotice) && scanStatus.text && (
                               <div className="bg-slate-900/95 border-t border-slate-800 px-4 py-1.5">
                                   <div className="max-w-5xl mx-auto flex items-center justify-between gap-4 text-[11px]">
                                       <span className="text-slate-300 truncate">{scanStatus.text}</span>
-                                      <span className="font-mono text-amber-400 shrink-0">{scanStatus.progress}%</span>
+                                      {scanStatus.scanning ? (
+                                          <span className="font-mono text-amber-400 shrink-0">{scanStatus.progress}%</span>
+                                      ) : (
+                                          <span className="font-mono text-emerald-400 font-semibold shrink-0">À jour</span>
+                                      )}
                                   </div>
                               </div>
                           )}
@@ -5951,7 +6425,9 @@
                                           </div>
                                       </div>
 
-                                      {hasActiveRoutine ? (
+                                      {doneToday ? (
+										renderRoutineCompletedCard()
+									  ) : hasActiveRoutine ? (
                                           <div className="bg-slate-950/80 p-4 sm:p-5 rounded-xl border border-slate-800 space-y-4">
                                               <div className="flex justify-between items-center">
                                                   <span className="text-xs font-semibold text-amber-400">
@@ -6403,7 +6879,9 @@
                                                   </div>
                                               </div>
 
-                                              {hasActiveRoutine ? (
+                                              {doneToday ? (
+												renderRoutineCompletedCard()
+											  ) : hasActiveRoutine ? (
                                           <div className="bg-slate-950/80 p-4 sm:p-5 rounded-xl border border-slate-800 space-y-4">
                                               <div className="flex justify-between items-center">
                                                   <span className="text-xs font-semibold text-amber-400">
