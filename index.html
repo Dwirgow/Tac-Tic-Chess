@@ -742,24 +742,170 @@
             };
         };
 
-        // ===== MOTEUR D'ÉCHECS : Stockfish 19 (WebAssembly) avec repli automatique sur Stockfish 10 =====
-        // Stockfish 19 « lite » (≈ 1,7 Mo, un seul thread, aucun réglage serveur nécessaire) est chargé depuis
-        // un CDN. S'il ne démarre pas (hors ligne, réseau filtré, navigateur ancien...), l'appli retombe sur
-        // l'ancien Stockfish 10 : elle fonctionne donc dans tous les cas.
-        const SF19_JS_URL = 'https://cdn.jsdelivr.net/npm/stockfish@19.0.2/bin/stockfish-19-lite-single.js';
-        const SF19_WASM_URL = 'https://cdn.jsdelivr.net/npm/stockfish@19.0.2/bin/stockfish-19-lite-single.wasm';
-        const SF10_JS_URL = 'https://cdnjs.cloudflare.com/ajax/libs/stockfish.js/10.0.2/stockfish.js';
+        // ===== MOTEUR D'ÉCHECS : Stockfish WebAssembly récent (unpkg) avec nom court et repli Stockfish 10 =====
+        const PINNED_ENGINE_FALLBACKS = [
+            {
+                name: 'Stockfish 18',
+                js: 'https://unpkg.com/stockfish@18.0.0/src/stockfish-18-lite-single.js',
+                wasm: 'https://unpkg.com/stockfish@18.0.0/src/stockfish-18-lite-single.wasm'
+            },
+            {
+                name: 'Stockfish 17.1',
+                js: 'https://unpkg.com/stockfish@17.1.0/src/stockfish-17.1-lite-single.js',
+                wasm: 'https://unpkg.com/stockfish@17.1.0/src/stockfish-17.1-lite-single.wasm'
+            },
+            {
+                name: 'Stockfish 17',
+                js: 'https://unpkg.com/stockfish@17.0.0/src/stockfish-17-lite-single.js',
+                wasm: 'https://unpkg.com/stockfish@17.0.0/src/stockfish-17-lite-single.wasm'
+            },
+            {
+                name: 'Stockfish 16.1',
+                js: 'https://unpkg.com/stockfish@16.1.0/src/stockfish-16.1-lite-single.js',
+                wasm: 'https://unpkg.com/stockfish@16.1.0/src/stockfish-16.1-lite-single.wasm'
+            },
+            {
+                name: 'Stockfish 16',
+                js: 'https://unpkg.com/stockfish@16.0.0/src/stockfish-nnue-16-single.js',
+                wasm: 'https://unpkg.com/stockfish@16.0.0/src/stockfish-nnue-16-single.wasm'
+            },
+            {
+                name: 'Stockfish 10',
+                js: 'https://cdnjs.cloudflare.com/ajax/libs/stockfish.js/10.0.2/stockfish.js',
+                wasm: null
+            }
+        ];
 
-        // Un Worker ne peut pas être créé directement depuis une autre origine : on passe par un petit Blob.
-        // Le fragment (#...) indique au moteur où trouver son fichier .wasm.
-        const makeEngineWorker = (scriptUrl, wasmUrl = null) => {
-            const blob = new Blob([`importScripts('${scriptUrl}');`], { type: 'application/javascript' });
-            return new Worker(URL.createObjectURL(blob) + (wasmUrl ? '#' + encodeURIComponent(wasmUrl) : ''));
+        // Nettoie l'identifiant UCI pour n'afficher QUE "Stockfish <version>" (ex: "Stockfish 19", "Stockfish 18", "Stockfish 10")
+        const formatEngineDisplayName = (rawName, fallbackName = 'Stockfish') => {
+            const src = (rawName || '').trim();
+            // Capture un numéro de version (1 à 2 chiffres + sous-version éventuelle), en ignorant les dates type "2019-08-15"
+            const verMatch = src.match(/stockfish(?:\.js)?\s+v?(\d{1,2}(?:\.\d+)?)(?!\d|-)/i);
+            if (verMatch) {
+                return `Stockfish ${verMatch[1].replace(/\.0$/, '')}`;
+            }
+            if (fallbackName && /^Stockfish(\s+\d+(?:\.\d+)?)?$/i.test(fallbackName.trim())) {
+                return fallbackName.trim();
+            }
+            return 'Stockfish';
         };
 
-        // Envoie "uci" et attend "uciok" : true si le moteur répond avant le délai
-        const waitForUciOk = (worker, timeoutMs) => new Promise((resolve) => {
+        let cachedEngineCandidates = null;
+        let cachedEngineBundle = null;
+
+        const fetchWithLimit = async (url, timeoutMs = 15000) => {
+            const ctrl = new AbortController();
+            const t = setTimeout(() => ctrl.abort(), timeoutMs);
+            try {
+                const res = await fetch(url, { mode: 'cors', credentials: 'omit', signal: ctrl.signal });
+                return res.ok ? res : null;
+            } catch (e) {
+                return null;
+            } finally {
+                clearTimeout(t);
+            }
+        };
+
+        const fetchJsonFast = async (url, timeoutMs = 3500) => {
+            const res = await fetchWithLimit(url, timeoutMs);
+            if (!res) return null;
+            try { return await res.json(); } catch (e) { return null; }
+        };
+
+        // Cherche Stockfish 19 en priorité sur npm, puis la dernière version stable publiée
+        const getEngineCandidates = async () => {
+            if (cachedEngineCandidates) return cachedEngineCandidates;
+            const dynamicList = [];
+
+            const [pkg19, pkgLatest, regLatest] = await Promise.all([
+                fetchJsonFast('https://unpkg.com/stockfish@19/package.json', 3500),
+                fetchJsonFast('https://unpkg.com/stockfish/package.json', 3500),
+                fetchJsonFast('https://registry.npmjs.org/stockfish/latest', 3500)
+            ]);
+
+            const discoveredVersions = Array.from(new Set(
+                [pkg19?.version, pkgLatest?.version, regLatest?.version].filter(Boolean)
+            ));
+
+            for (const ver of discoveredVersions) {
+                const parts = ver.split('.');
+                const major = parts[0];
+                const shortVer = parts.slice(0, 2).join('.').replace(/\.0$/, '');
+                const tags = Array.from(new Set([shortVer, major]));
+                for (const folder of ['src', 'bin']) {
+                    for (const tag of tags) {
+                        dynamicList.push({
+                            name: `Stockfish ${shortVer}`,
+                            js: `https://unpkg.com/stockfish@${ver}/${folder}/stockfish-${tag}-lite-single.js`,
+                            wasm: `https://unpkg.com/stockfish@${ver}/${folder}/stockfish-${tag}-lite-single.wasm`
+                        });
+                    }
+                }
+            }
+
+            const seen = new Set();
+            const merged = [];
+            for (const c of [...dynamicList, ...PINNED_ENGINE_FALLBACKS]) {
+                if (!seen.has(c.js)) {
+                    seen.add(c.js);
+                    merged.push(c);
+                }
+            }
+            if (dynamicList.length > 0) cachedEngineCandidates = merged;
+            return merged;
+        };
+
+        // Instancie un Worker à partir du code JS et du binaire WASM déjà téléchargés en mémoire
+        const spawnWorkerFromBundle = (bundle) => {
+            let wasmBlobUrl = null;
+            if (bundle.wasmBuf) {
+                wasmBlobUrl = URL.createObjectURL(new Blob([bundle.wasmBuf], { type: 'application/wasm' }));
+            }
+            const isFileProto = typeof location !== 'undefined' && location.protocol === 'file:';
+            const targetWasmUrl = isFileProto ? (bundle.remoteWasmUrl || wasmBlobUrl) : wasmBlobUrl;
+
+            const shim = targetWasmUrl ? [
+                `const __WASM_URL = ${JSON.stringify(targetWasmUrl)};`,
+                `const __origFetch = self.fetch.bind(self);`,
+                `self.fetch = function(input, init) {`,
+                `    const u = typeof input === 'string' ? input : ((input && input.url) || '');`,
+                `    if (!/\\.nnue(\\?|$)/i.test(u)) return __origFetch(__WASM_URL);`,
+                `    return __origFetch(input, init);`,
+                `};`,
+                `if (self.XMLHttpRequest) {`,
+                `    const __origOpen = self.XMLHttpRequest.prototype.open;`,
+                `    self.XMLHttpRequest.prototype.open = function(method, url, async, user, password) {`,
+                `        const s = typeof url === 'string' ? url : String(url || '');`,
+                `        const dest = /\\.nnue(\\?|$)/i.test(s) ? url : __WASM_URL;`,
+                `        const isAsync = arguments.length < 3 ? true : Boolean(async);`,
+                `        return __origOpen.call(this, method, dest, isAsync, user, password);`,
+                `    };`,
+                `}`
+            ].join('\n') : '';
+
+            const jsBlobUrl = URL.createObjectURL(
+                new Blob([shim ? (shim + '\n' + bundle.jsText) : bundle.jsText], { type: 'application/javascript' })
+            );
+
+            let worker;
+            try {
+                worker = new Worker(targetWasmUrl ? `${jsBlobUrl}#${encodeURIComponent(targetWasmUrl)}` : jsBlobUrl);
+            } catch (e) {
+                worker = new Worker(jsBlobUrl);
+            }
+
+            const origTerminate = worker.terminate.bind(worker);
+            worker.terminate = () => {
+                if (jsBlobUrl) { try { URL.revokeObjectURL(jsBlobUrl); } catch (e) {} }
+                if (wasmBlobUrl) { try { URL.revokeObjectURL(wasmBlobUrl); } catch (e) {} }
+                origTerminate();
+            };
+            return worker;
+        };
+
+        const waitForUciOk = (worker, timeoutMs, fallbackName) => new Promise((resolve) => {
             let finished = false;
+            let cleanName = formatEngineDisplayName('', fallbackName);
             let timer = null;
             const end = (ok) => {
                 if (finished) return;
@@ -767,9 +913,19 @@
                 clearTimeout(timer);
                 worker.removeEventListener('message', onMsg);
                 worker.removeEventListener('error', onErr);
-                resolve(ok);
+                resolve({ ok, name: cleanName });
             };
-            const onMsg = (e) => { if (typeof e.data === 'string' && e.data.startsWith('uciok')) end(true); };
+            const onMsg = (e) => {
+                if (typeof e.data !== 'string') return;
+                const line = e.data.trim();
+                const idMatch = line.match(/^id\s+name\s+(.+)$/i);
+                if (idMatch && idMatch[1]) {
+                    cleanName = formatEngineDisplayName(idMatch[1], fallbackName);
+                }
+                if (line === 'uciok' || line.startsWith('uciok')) {
+                    end(true);
+                }
+            };
             const onErr = () => end(false);
             timer = setTimeout(() => end(false), timeoutMs);
             worker.addEventListener('message', onMsg);
@@ -777,21 +933,52 @@
             worker.postMessage('uci');
         });
 
-        let stockfish19Failed = false; // si Stockfish 19 a échoué une fois, on ne réessaie pas avant le prochain lancement
         const createStockfishWorker = async () => {
-            if (!stockfish19Failed) {
+            if (cachedEngineBundle) {
                 let w = null;
                 try {
-                    w = makeEngineWorker(SF19_JS_URL, SF19_WASM_URL);
-                    if (await waitForUciOk(w, 15000)) return { worker: w, engine: 'Stockfish 19' };
-                } catch (e) { /* on bascule sur le repli */ }
-                try { if (w) w.terminate(); } catch (e) {}
-                stockfish19Failed = true;
-                console.warn('Stockfish 19 indisponible : utilisation de Stockfish 10.');
+                    w = spawnWorkerFromBundle(cachedEngineBundle);
+                    const res = await waitForUciOk(w, 8000, cachedEngineBundle.name);
+                    if (res.ok) return { worker: w, engine: res.name };
+                } catch (e) {}
+                if (w) { try { w.terminate(); } catch (e) {} }
+                cachedEngineBundle = null;
             }
-            const w10 = makeEngineWorker(SF10_JS_URL);
-            await waitForUciOk(w10, 4000);
-            return { worker: w10, engine: 'Stockfish 10' };
+
+            const candidates = navigator.onLine ? await getEngineCandidates() : PINNED_ENGINE_FALLBACKS;
+            for (const cand of candidates) {
+                let w = null;
+                try {
+                    const [jsRes, wasmRes] = await Promise.all([
+                        fetchWithLimit(cand.js, 12000),
+                        cand.wasm ? fetchWithLimit(cand.wasm, 20000) : Promise.resolve(null)
+                    ]);
+                    if (!jsRes) continue;
+                    if (cand.wasm && !wasmRes) continue;
+
+                    const jsText = await jsRes.text();
+                    let wasmBuf = null;
+                    if (cand.wasm) {
+                        wasmBuf = await wasmRes.arrayBuffer();
+                        const magic = new Uint8Array(wasmBuf.slice(0, 4));
+                        // Vérifie l'en-tête binaire WebAssembly (\0asm)
+                        if (magic[0] !== 0x00 || magic[1] !== 0x61 || magic[2] !== 0x73 || magic[3] !== 0x6d) {
+                            continue;
+                        }
+                    }
+
+                    const bundle = { name: cand.name, jsText, wasmBuf, remoteWasmUrl: cand.wasm };
+                    w = spawnWorkerFromBundle(bundle);
+                    const res = await waitForUciOk(w, 12000, cand.name);
+                    if (res.ok) {
+                        bundle.name = res.name;
+                        cachedEngineBundle = bundle;
+                        return { worker: w, engine: res.name };
+                    }
+                } catch (e) {}
+                if (w) { try { w.terminate(); } catch (e) {} }
+            }
+            throw new Error('Aucun moteur Stockfish disponible.');
         };
 
         // ===== SÉRIE DE GAFFES PERSISTANTE =====
@@ -2375,7 +2562,7 @@
                   const eng = await createStockfishWorker();
                   tempWorker = eng.worker;
                   // Moteur récent = analyse plus profonde (donc plus fiable) dans un temps comparable
-                  const CC_DEPTH = eng.engine === 'Stockfish 19' ? 14 : 10;
+                  const CC_DEPTH = (eng.engine && !eng.engine.includes('10')) ? 14 : 10;
                   const CC_DEPTH_MULTI = CC_DEPTH - 2; // liste des coups acceptables (plusieurs variantes)
 
                   const newBlunders = [];
@@ -2731,45 +2918,10 @@
                 }, 100);
 
                 try {
-                    // Stockfish 19 (WebAssembly), avec repli automatique sur Stockfish 10
                     const eng = await createStockfishWorker();
-                    const worker = eng.worker;
+                    attachAnalysisListener(eng.worker);
                     setEngineName(eng.engine);
-                    worker.onmessage = (e) => {
-                        const line = e.data;
-                        if (typeof line === 'string' && line.startsWith('info depth') && line.includes('score') && line.includes(' pv ')) {
-                            const depthMatch = line.match(/depth (\d+)/);
-                            if ((depthMatch && parseInt(depthMatch[1], 10) >= 2) || line.includes('score mate')) {
-                                const isWhiteToMove = currentFenRef.current.includes(' w ');
-                                let scoreStr = '';
-                                const cpMatch = line.match(/score cp (-?\d+)/);
-                                const mateMatch = line.match(/score mate (-?\d+)/);
-                                
-                                if (cpMatch) {
-                                    let cp = parseInt(cpMatch[1], 10);
-                                    if (!isWhiteToMove) cp = -cp;
-                                    scoreStr = (cp > 0 ? '+' : '') + (cp / 100).toFixed(2);
-                                } else if (mateMatch) {
-                                    let mate = parseInt(mateMatch[1], 10);
-                                    if (!isWhiteToMove) mate = -mate;
-                                    scoreStr = mate > 0 ? '+M' + mate : '-M' + Math.abs(mate);
-                                }
-
-                                const pvMatch = line.match(/ pv (.*)/);
-                                let pvStr = '';
-                                let bestUci = '';
-                                let bestSan = '';
-                                if (pvMatch) {
-                                    const rawPv = pvMatch[1].trim();
-                                    bestUci = rawPv.split(/\s+/)[0] || '';
-                                    pvStr = formatPV(currentFenRef.current, rawPv);
-                                    bestSan = formatBestMoveSAN(currentFenRef.current, bestUci);
-                                }
-                                setAnalysis({ eval: scoreStr, pv: pvStr, bestUci, bestSan });
-                            }
-                        }
-                    };
-                    setEngineWorker(worker);
+                    setEngineWorker(eng.worker);
                 } catch (err) {
                     console.error("Erreur Stockfish", err);
                 }
@@ -2786,6 +2938,43 @@
                 if (engineWorker) engineWorker.terminate();
             };
           }, []);
+		  
+		  const attachAnalysisListener = (worker) => {
+              worker.onmessage = (e) => {
+                  const line = e.data;
+                  if (typeof line === 'string' && line.startsWith('info depth') && line.includes('score') && line.includes(' pv ')) {
+                      const depthMatch = line.match(/depth (\d+)/);
+                      if ((depthMatch && parseInt(depthMatch[1], 10) >= 2) || line.includes('score mate')) {
+                          const isWhiteToMove = currentFenRef.current.includes(' w ');
+                          let scoreStr = '';
+                          const cpMatch = line.match(/score cp (-?\d+)/);
+                          const mateMatch = line.match(/score mate (-?\d+)/);
+
+                          if (cpMatch) {
+                              let cp = parseInt(cpMatch[1], 10);
+                              if (!isWhiteToMove) cp = -cp;
+                              scoreStr = (cp > 0 ? '+' : '') + (cp / 100).toFixed(2);
+                          } else if (mateMatch) {
+                              let mate = parseInt(mateMatch[1], 10);
+                              if (!isWhiteToMove) mate = -mate;
+                              scoreStr = mate > 0 ? '+M' + mate : '-M' + Math.abs(mate);
+                          }
+
+                          const pvMatch = line.match(/ pv (.*)/);
+                          let pvStr = '';
+                          let bestUci = '';
+                          let bestSan = '';
+                          if (pvMatch) {
+                              const rawPv = pvMatch[1].trim();
+                              bestUci = rawPv.split(/\s+/)[0] || '';
+                              pvStr = formatPV(currentFenRef.current, rawPv);
+                              bestSan = formatBestMoveSAN(currentFenRef.current, bestUci);
+                          }
+                          setAnalysis({ eval: scoreStr, pv: pvStr, bestUci, bestSan });
+                      }
+                  }
+              };
+          };
 
           useEffect(() => {
               const activeList = gameMode === 'woodpecker' ? woodpeckerPuzzles : dailyPuzzles;
@@ -2793,6 +2982,32 @@
                   lastCompletedPuzzleRef.current = activeList[currentPuzzleIdx];
               }
           }, [puzzleState, currentPuzzleIdx, dailyPuzzles, woodpeckerPuzzles, gameMode]);
+		  
+		  // Si le mode correction/analyse s'ouvre alors qu'un moteur de repli était actif, retente Stockfish 19 en priorité
+          useEffect(() => {
+              if (!isAnalysisActive || !engineWorker || (engineName && !engineName.includes('10')) || !navigator.onLine) return;
+              let cancelled = false;
+              (async () => {
+                  try {
+                      const eng = await createStockfishWorker();
+                      if (cancelled) {
+                          eng.worker.terminate();
+                          return;
+                      }
+                      if (eng.engine !== engineName) {
+                          attachAnalysisListener(eng.worker);
+                          setEngineWorker(prev => {
+                              if (prev) { try { prev.terminate(); } catch (e) {} }
+                              return eng.worker;
+                          });
+                          setEngineName(eng.engine);
+                      } else {
+                          eng.worker.terminate();
+                      }
+                  } catch (e) {}
+              })();
+              return () => { cancelled = true; };
+          }, [isAnalysisActive, engineWorker, engineName]);
 
           useEffect(() => {
               currentFenRef.current = currentFen;
@@ -2923,11 +3138,96 @@
               }
           }, [selectedDate, history, databases, gameMode, dailySets, ratedState.elo]);
 
-          // Chronomètre global + sauvegarde continue du temps restant d'échauffement
+          // Suivi temps réel de la visibilité de l'application (verrouillage écran, app en arrière-plan, changement d'onglet)
+          const [isAppActive, setIsAppActive] = useState(() =>
+              typeof document !== 'undefined' ? (!document.hidden && document.visibilityState === 'visible') : true
+          );
+
+          const globalTimeRef = useRef(globalTime);
           useEffect(() => {
-              let interval;
-              if (view === 'playing' && !isPaused && ['daily', 'woodpecker', 'survival', 'rush', 'themes', 'chesscom', 'routine'].includes(gameMode)) {
-                  interval = setInterval(() => {
+              globalTimeRef.current = globalTime;
+          }, [globalTime]);
+
+          useEffect(() => {
+              const saveRemainingOnHide = () => {
+                  if (view === 'playing' && gameMode === 'daily' && !isPracticeMode) {
+                      const hKey = getHistoryKey(selectedDate);
+                      setHistory(prev => {
+                          if (!prev[hKey]) return prev;
+                          const next = {
+                              ...prev,
+                              [hKey]: { ...prev[hKey], remainingTime: globalTimeRef.current }
+                          };
+                          localStorage.setItem('chessDaily_history_elo', JSON.stringify(next));
+                          return next;
+                      });
+                  }
+              };
+
+              const updateActivity = () => {
+                  const visible = !document.hidden && document.visibilityState === 'visible';
+                  const focused = typeof document.hasFocus === 'function' ? document.hasFocus() : true;
+                  const active = visible && focused;
+                  if (!active) saveRemainingOnHide();
+                  setIsAppActive(active);
+              };
+
+              const handleHide = () => {
+                  saveRemainingOnHide();
+                  setIsAppActive(false);
+              };
+
+              const handlePointerWake = () => {
+                  if (!document.hidden && document.visibilityState === 'visible') {
+                      setIsAppActive(true);
+                  }
+              };
+
+              document.addEventListener('visibilitychange', updateActivity);
+              window.addEventListener('focus', updateActivity);
+              window.addEventListener('blur', handleHide);
+              window.addEventListener('pageshow', updateActivity);
+              window.addEventListener('pagehide', handleHide);
+              window.addEventListener('pointerdown', handlePointerWake, { passive: true });
+
+              return () => {
+                  document.removeEventListener('visibilitychange', updateActivity);
+                  window.removeEventListener('focus', updateActivity);
+                  window.removeEventListener('blur', handleHide);
+                  window.removeEventListener('pageshow', updateActivity);
+                  window.removeEventListener('pagehide', handleHide);
+                  window.removeEventListener('pointerdown', handlePointerWake);
+              };
+          }, [view, gameMode, isPracticeMode, selectedDate]);
+
+          // Chronomètre global : ne défile QUE lorsque l'échiquier est ouvert, actif et au premier plan
+          useEffect(() => {
+              const isDailyCorrection = gameMode === 'daily' && isPracticeMode;
+              const isBoardOpenAndActive =
+                  view === 'playing' &&
+                  isAppActive &&
+                  !isPaused &&
+                  puzzleState === 'playing' &&
+                  !isAnalysisActive &&
+                  !showSettings &&
+                  !showOnboarding &&
+                  !milestoneModal;
+
+              if (!isBoardOpenAndActive || !['daily', 'woodpecker', 'survival', 'rush', 'themes', 'chesscom', 'routine'].includes(gameMode)) {
+                  return;
+              }
+
+              const interval = setInterval(() => {
+                  if (
+                      document.hidden ||
+                      document.visibilityState !== 'visible' ||
+                      (typeof document.hasFocus === 'function' && !document.hasFocus())
+                  ) {
+                      return;
+                  }
+
+                  // En mode correction du Défi 5 minutes, le compte à rebours global est désactivé
+                  if (!isDailyCorrection) {
                       setGlobalTime(prev => {
                           if (gameMode === 'routine' && routineSession?.phase === 1) {
                               const nextTime = Math.max(0, prev - 1);
@@ -2945,20 +3245,34 @@
                               return prev + 1;
                           }
                           if (prev <= 1 && (gameMode === 'daily' || gameMode === 'rush' || (gameMode === 'woodpecker' && woodpeckerState?.currentCycle > 1))) {
-                              handleTimeOut();
+                              setTimeout(() => handleTimeOut(), 0);
                               return 0;
                           }
                           return prev - 1;
                       });
-                      setCurrentPuzzleTime(prev => {
-                          if (document.hidden) return prev;
-                          if (prev < 600) activeBoardSecBufferRef.current += 1;
-                          return prev + 1;
-                      });
-                  }, 1000);
-              }
+                  }
+
+                  setCurrentPuzzleTime(prev => {
+                      if (prev < 600) activeBoardSecBufferRef.current += 1;
+                      return prev + 1;
+                  });
+              }, 1000);
+
               return () => clearInterval(interval);
-          }, [view, isPaused, gameMode, woodpeckerState, routineSession]);
+          }, [
+              view,
+              isAppActive,
+              isPaused,
+              puzzleState,
+              isAnalysisActive,
+              showSettings,
+              showOnboarding,
+              milestoneModal,
+              gameMode,
+              isPracticeMode,
+              woodpeckerState,
+              routineSession
+          ]);
 
           // Bascule automatique à la fin des 3 min d'Échauffement vers l'Étape 2 (Calcul Pur)
           useEffect(() => {
@@ -3272,10 +3586,17 @@
               }
               setDailyPuzzles(puzzlesForDay);
               clearLastEloDelta();
-              setIsPracticeMode(forcePractice);
 
               const hKey = getHistoryKey(selectedDate);
               const oldHistoryDay = history[hKey];
+              const alreadyCompleted = Boolean(
+                  oldHistoryDay &&
+                  Array.isArray(oldHistoryDay.officialTimes || oldHistoryDay.times) &&
+                  (oldHistoryDay.officialTimes || oldHistoryDay.times).every(t => t !== null)
+              );
+              const practice = forcePractice || alreadyCompleted;
+              setIsPracticeMode(practice);
+
               let initialTimes = [null, null, null, null, null];
               let savedTime = 300;
 
@@ -3288,7 +3609,7 @@
               setPuzzleTimes(initialTimes);
 
               let firstUnsolved = 0;
-              if (!forcePractice) {
+              if (!practice) {
                   for (let i = 0; i < 5; i++) {
                       if (initialTimes[i] === null) { firstUnsolved = i; break; }
                   }
@@ -9080,9 +9401,11 @@
                               <div className="text-xs font-mono text-slate-400">
                                   Elo <strong className="text-amber-400 text-sm">{ratedState.elo}</strong>
                               </div>
+							  {!(gameMode === 'daily' && isPracticeMode) && (
                               <div className={`text-base font-mono font-bold px-3 py-1.5 bg-slate-950 rounded-lg border ${isCountdownUrgent ? 'text-rose-400 border-rose-500/40 animate-pulse' : 'text-slate-100 border-slate-800'}`}>
                                   {formatTime(globalTime)}
                               </div>
+							  )}
                           </div>
 
                           {progressWidget && (
