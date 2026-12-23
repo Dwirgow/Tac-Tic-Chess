@@ -51,6 +51,8 @@
             background-color: #e4ebf3;
             color: #0f172a;
             font-family: 'Plus Jakarta Sans', -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif;
+            font-variant-ligatures: none;
+            font-feature-settings: "liga" 0, "clig" 0;
             margin: 0;
             padding: 0;
             width: 100%;
@@ -934,7 +936,7 @@
         });
 
         const createStockfishWorker = async () => {
-            if (cachedEngineBundle) {
+            if (cachedEngineBundle && (cachedEngineBundle.wasmBuf || !navigator.onLine)) {
                 let w = null;
                 try {
                     w = spawnWorkerFromBundle(cachedEngineBundle);
@@ -961,7 +963,6 @@
                     if (cand.wasm) {
                         wasmBuf = await wasmRes.arrayBuffer();
                         const magic = new Uint8Array(wasmBuf.slice(0, 4));
-                        // Vérifie l'en-tête binaire WebAssembly (\0asm)
                         if (magic[0] !== 0x00 || magic[1] !== 0x61 || magic[2] !== 0x73 || magic[3] !== 0x6d) {
                             continue;
                         }
@@ -980,6 +981,129 @@
             }
             throw new Error('Aucun moteur Stockfish disponible.');
         };
+
+        // ===== SOURCE UNIQUE DE VÉRITÉ STOCKFISH (100 % DÉTERMINISTE) =====
+        const SF_CANONICAL_DEPTH = 16;
+        const CANONICAL_SF_CACHE = new Map();
+
+        const evalCanonicalWithWorker = (worker, fen, { depth = SF_CANONICAL_DEPTH, resetHash = true, timeoutMs = 25000 } = {}) => {
+            if (!worker || !fen) {
+                return Promise.resolve({ cp: 0, evalStr: '0.00', pvUci: '', pvStr: '', bestMove: null, bestUci: '', bestSan: '', depth: 0 });
+            }
+            const useCache = (depth === SF_CANONICAL_DEPTH && resetHash);
+            if (useCache && CANONICAL_SF_CACHE.has(fen)) {
+                return Promise.resolve(CANONICAL_SF_CACHE.get(fen));
+            }
+
+            return new Promise((resolve) => {
+                const isWhite = fen.split(' ')[1] === 'w';
+                let phase = 'sync';
+                let latest = null;
+                let bestMoveFromEngine = null;
+                let hardTimer = null;
+                let finished = false;
+
+                const finish = () => {
+                    if (finished) return;
+                    finished = true;
+                    clearTimeout(hardTimer);
+                    worker.removeEventListener('message', onMsg);
+
+                    const pvFirst = latest?.pvUci ? latest.pvUci.split(/\s+/)[0] : null;
+                    const bestUci = bestMoveFromEngine || pvFirst || '';
+                    let pvUci = latest?.pvUci || bestUci;
+                    if (bestUci && pvFirst && bestUci !== pvFirst) {
+                        pvUci = bestUci;
+                    }
+
+                    const result = {
+                        cp: latest ? latest.cp : 0,
+                        evalStr: latest ? latest.evalStr : '0.00',
+                        pvUci,
+                        pvStr: bestUci ? formatPV(fen, pvUci) : '',
+                        bestMove: bestUci || null,
+                        bestUci,
+                        bestSan: bestUci ? formatBestMoveSAN(fen, bestUci) : '',
+                        depth: latest ? latest.depth : 0
+                    };
+
+                    if (useCache && result.bestUci && result.depth >= Math.min(depth, 12)) {
+                        CANONICAL_SF_CACHE.set(fen, result);
+                    }
+                    resolve(result);
+                };
+
+                const onMsg = (e) => {
+                    const line = e.data;
+                    if (typeof line !== 'string') return;
+
+                    if (phase === 'sync') {
+                        if (line.startsWith('readyok')) {
+                            phase = 'search';
+                            worker.postMessage(`position fen ${fen}`);
+                            worker.postMessage(`go depth ${depth}`);
+                        }
+                        return;
+                    }
+
+                    if (line.startsWith('info') && line.includes(' score ') && line.includes(' pv ')) {
+                        if (line.includes('lowerbound') || line.includes('upperbound')) return;
+                        const d = parseInt((line.match(/ depth (\d+)/) || [0, '0'])[1], 10);
+                        const cpM = line.match(/ score cp (-?\d+)/);
+                        const mateM = line.match(/ score mate (-?\d+)/);
+                        let cpVal = 0;
+                        let evalStr = '';
+                        if (cpM) {
+                            let rawCp = parseInt(cpM[1], 10);
+                            if (!isWhite) rawCp = -rawCp;
+                            cpVal = rawCp;
+                            evalStr = (rawCp > 0 ? '+' : '') + (rawCp / 100).toFixed(2);
+                        } else if (mateM) {
+                            let rawMate = parseInt(mateM[1], 10);
+                            if (!isWhite) rawMate = -rawMate;
+                            cpVal = rawMate > 0 ? (10000 - Math.abs(rawMate) * 10) : (-10000 + Math.abs(rawMate) * 10);
+                            evalStr = rawMate > 0 ? `+M${rawMate}` : `-M${Math.abs(rawMate)}`;
+                        } else {
+                            return;
+                        }
+                        const pvUci = line.split(' pv ')[1].trim();
+                        if (!latest || d >= latest.depth) {
+                            latest = { cp: cpVal, evalStr, pvUci, depth: d };
+                        }
+                    } else if (line.startsWith('bestmove')) {
+                        const parts = line.split(/\s+/);
+                        bestMoveFromEngine = (parts[1] && parts[1] !== '(none)') ? parts[1] : null;
+                        finish();
+                    }
+                };
+
+                hardTimer = setTimeout(() => {
+                    try { worker.postMessage('stop'); } catch (e) {}
+                    setTimeout(finish, 300);
+                }, timeoutMs);
+
+                worker.addEventListener('message', onMsg);
+                worker.postMessage('stop');
+                if (resetHash) worker.postMessage('ucinewgame');
+                worker.postMessage('setoption name MultiPV value 1');
+                worker.postMessage('isready');
+            });
+        };
+
+        // Purge unique des anciennes gaffes non canoniques pour repartir sur la 1re ligne stricte de Stockfish 19
+        const ensureCanonicalChessComPuzzles = () => {
+            try {
+                if (localStorage.getItem('tactic_cc_strict_sf19_v1') === 'true') return;
+                localStorage.removeItem('tactic_chesscom_puzzles');
+                localStorage.removeItem('tactic_chesscom_session');
+                localStorage.removeItem('tactic_cc_scanned_games');
+                Object.keys(localStorage).forEach(k => {
+                    if (k.startsWith('tactic_cc_last_sync_')) localStorage.removeItem(k);
+                });
+                localStorage.setItem('tactic_cc_strict_sf19_v1', 'true');
+            } catch (e) {}
+        };
+        ensureCanonicalChessComPuzzles();
 
         // ===== SÉRIE DE GAFFES PERSISTANTE =====
         // Une « série » = liste ordonnée de gaffes + résultat de chacune ('solved' | 'failed' | null).
@@ -1321,7 +1445,40 @@
           const [isPracticeMode, setIsPracticeMode] = useState(false); 
           const [history, setHistory] = useState({});
           const [survivalHistory, setSurvivalHistory] = useState({});
-		  const [rushState, setRushState] = useState({ score: 0, mistakes: 0 });
+		  const [rushState, setRushState] = useState(() => {
+              try {
+                  const saved = localStorage.getItem('tactic_rush_session');
+                  if (saved) {
+                      const parsed = JSON.parse(saved);
+                      if (parsed && typeof parsed === 'object') {
+                          return {
+                              score: parsed.score || 0,
+                              mistakes: parsed.mistakes || 0,
+                              status: parsed.status || 'idle',
+                              currentIndex: parsed.currentIndex || 0,
+                              timeRemaining: parsed.timeRemaining ?? 180,
+                              puzzles: Array.isArray(parsed.puzzles) ? parsed.puzzles : []
+                          };
+                      }
+                  }
+              } catch (e) {}
+              return { score: 0, mistakes: 0, status: 'idle', currentIndex: 0, timeRemaining: 180, puzzles: [] };
+          });
+
+          const rushStateRef = useRef(rushState);
+          useEffect(() => {
+              rushStateRef.current = rushState;
+          }, [rushState]);
+
+          const saveRushState = (updaterOrVal) => {
+              setRushState(prev => {
+                  const next = typeof updaterOrVal === 'function' ? updaterOrVal(prev) : updaterOrVal;
+                  rushStateRef.current = next;
+                  if (next) localStorage.setItem('tactic_rush_session', JSON.stringify(next));
+                  else localStorage.removeItem('tactic_rush_session');
+                  return next;
+              });
+          };
           const [rushLeaderboard, setRushLeaderboard] = useState([]);
 		  
 		  const [woodpeckerState, setWoodpeckerState] = useState(() => {
@@ -2086,7 +2243,7 @@
               return false;
           };
 
-          const startGuidedRoutine = async () => {
+          const startGuidedRoutine = async (overrideDuration = null) => {
               if (isRoutineDoneToday()) {
                   setView('home');
                   setHomeTab('modes');
@@ -2094,8 +2251,21 @@
                   setGameMode('themes');
                   return;
               }
+
+              const chosenDuration = (overrideDuration === 30 || overrideDuration === 45)
+                  ? overrideDuration
+                  : routineConfig.duration;
+
+              if (overrideDuration === 30 || overrideDuration === 45) {
+                  setRoutineConfig(prev => {
+                      const u = { ...prev, duration: overrideDuration };
+                      localStorage.setItem('tactic_routine_meta', JSON.stringify(u));
+                      return u;
+                  });
+              }
+
               const allDbs = await loadAllDatabases();
-              const isLong = routineConfig.duration === 45;
+              const isLong = chosenDuration === 45;
               const calcCount = isLong ? 7 : 5;
               const stepCount = isLong ? 5 : 3;
               const userElo = ratedState.elo;
@@ -2151,7 +2321,7 @@
 
               const sessionObj = {
                   status: 'playing',
-                  duration: routineConfig.duration,
+                  duration: chosenDuration,
                   phase: 1,
                   currentIndex: 0,
                   warmupRemaining: 180,
@@ -2390,102 +2560,8 @@
           //   top     : [{ move, cp }, ...] les `multiPv` meilleurs coups (cp du point de vue des blancs)
           // Le moteur est TOUJOURS resynchronisé avant la recherche (stop + isready) pour ne jamais lire le
           // résultat tardif d'une analyse précédente (cause d'évaluations décalées d'une position à l'autre).
-          const evalPositionWithWorker = (worker, fen, depth = 14, multiPv = 1, softMs = 6000) => {
-              return new Promise((resolve) => {
-                  const isWhite = fen.split(' ')[1] === 'w';
-                  const byDepth = {};
-                  const latestLines = {};
-                  let bestMove = null;
-                  let phase = 'sync';
-                  let softTimer = null;
-                  let hardTimer = null;
-
-                  const finish = () => {
-                      clearTimeout(softTimer);
-                      clearTimeout(hardTimer);
-                      worker.removeEventListener('message', onMsg);
-                      if (multiPv > 1) {
-                          try { worker.postMessage('setoption name MultiPV value 1'); } catch (e) {}
-                      }
-
-                      // Prend la profondeur la plus haute où toutes les variantes ont été évaluées ensemble
-                      const depths = Object.keys(byDepth).map(Number).sort((a, b) => b - a);
-                      let chosenLines = latestLines;
-                      let resolvedDepth = 0;
-
-                      if (depths.length > 0) {
-                          const maxWidth = Math.max(...depths.map(d => Object.keys(byDepth[d]).length));
-                          const targetWidth = multiPv > 1 ? Math.min(multiPv, maxWidth) : 1;
-                          const consistentDepth = depths.find(d => Object.keys(byDepth[d]).length >= targetWidth && byDepth[d][1]);
-                          const pickD = consistentDepth !== undefined ? consistentDepth : depths[0];
-                          chosenLines = byDepth[pickD];
-                          resolvedDepth = pickD;
-                      }
-
-                      const idxs = Object.keys(chosenLines).map(Number).sort((a, b) => a - b);
-                      const top = idxs
-                          .map(k => ({
-                              move: (chosenLines[k].pv || '').split(/\s+/)[0],
-                              cp: chosenLines[k].cp,
-                              pv: chosenLines[k].pv
-                          }))
-                          .filter(item => Boolean(item.move));
-
-                      const primary = chosenLines[1] || (idxs.length ? chosenLines[idxs[0]] : null);
-                      const finalBest = (multiPv > 1 && top.length > 0)
-                          ? top[0].move
-                          : (bestMove || (top.length ? top[0].move : null));
-
-                      resolve({
-                          cp: primary ? primary.cp : 0,
-                          pv: primary ? primary.pv : '',
-                          bestMove: finalBest,
-                          depth: resolvedDepth,
-                          top
-                      });
-                  };
-
-                  const onMsg = (e) => {
-                      const line = e.data;
-                      if (typeof line !== 'string') return;
-
-                      if (phase === 'sync') {
-                          if (line.startsWith('readyok')) {
-                              phase = 'search';
-                              worker.postMessage(`setoption name MultiPV value ${multiPv}`);
-                              worker.postMessage(`position fen ${fen}`);
-                              worker.postMessage(`go depth ${depth}`);
-                              softTimer = setTimeout(() => worker.postMessage('stop'), softMs);
-                              hardTimer = setTimeout(finish, softMs + 8000);
-                          }
-                          return;
-                      }
-
-                      if (line.startsWith('info') && line.includes(' score ') && line.includes(' pv ')) {
-                          if (line.includes('lowerbound') || line.includes('upperbound')) return;
-                          const idx = parseInt((line.match(/ multipv (\d+)/) || [0, '1'])[1], 10);
-                          const d = parseInt((line.match(/ depth (\d+)/) || [0, '0'])[1], 10);
-                          const cpM = line.match(/ score cp (-?\d+)/);
-                          const mateM = line.match(/ score mate (-?\d+)/);
-                          let v;
-                          if (cpM) v = parseInt(cpM[1], 10);
-                          else if (mateM) v = parseInt(mateM[1], 10) > 0 ? 1200 : -1200;
-                          else return;
-                          const entry = { cp: isWhite ? v : -v, pv: line.split(' pv ')[1].trim(), depth: d };
-                          latestLines[idx] = entry;
-                          if (!byDepth[d]) byDepth[d] = {};
-                          byDepth[d][idx] = entry;
-                      } else if (line.startsWith('bestmove')) {
-                          const parts = line.split(' ');
-                          bestMove = parts[1] && parts[1] !== '(none)' ? parts[1] : null;
-                          finish();
-                      }
-                  };
-
-                  worker.addEventListener('message', onMsg);
-                  worker.postMessage('stop');
-                  worker.postMessage('isready');
-              });
+          const evalPositionWithWorker = (worker, fen, depth = SF_CANONICAL_DEPTH) => {
+              return evalCanonicalWithWorker(worker, fen, { depth, resetHash: true });
           };
 
           const syncChessComStatsOnly = async (forceRecalibrate = false) => {
@@ -2496,7 +2572,7 @@
               setScanStatus({ scanning: true, text: 'Récupération de ton Elo Chess.com...', progress: 40 });
               try {
                   const st = await fetchChessComJson(`https://api.chess.com/pub/player/${encodeURIComponent(cleanUser)}/stats`);
-                  extractedStats = extractChessComStats(st);
+                  const extractedStats = extractChessComStats(st);
                   setChessComStats(extractedStats);
                   localStorage.setItem('tactic_chesscom_stats', JSON.stringify(extractedStats));
                   const refElo = getPreferredEloFromStats(extractedStats, playStylePref);
@@ -2519,7 +2595,7 @@
           const autoNoticeTimerRef = useRef(null);
 
           const syncAndAnalyzeChessCom = async (opts = {}) => {
-              let {
+              const {
                   forceRescan = false,
                   customUser = null,
                   customStyle = null,
@@ -2527,12 +2603,6 @@
                   prefetchedStats = null,
                   silent = false
               } = opts;
-
-              // Remplace automatiquement une seule fois les anciennes gaffes générées par Stockfish 10
-              const needsSf19Migration = !localStorage.getItem('tactic_cc_sf19_v2');
-              if (needsSf19Migration) {
-                  forceRescan = true;
-              }
 
               const cleanUser = cleanChessComUsername(customUser !== null ? customUser : chessComUser);
               const activeStyle = customStyle || playStylePref || 'rapid';
@@ -2553,7 +2623,6 @@
 
               let tempWorker = null;
               try {
-                  // En mode silencieux, on vérifie d'abord s'il y a de nouvelles parties avant d'interroger /stats ou de lancer Stockfish
                   let extractedStats = prefetchedStats;
                   if (!extractedStats && (!silent || !chessComStats)) {
                       try {
@@ -2590,7 +2659,6 @@
                   let maxWindowEndTime = savedLastEndTime;
 
                   if (!forceRescan && savedLastEndTime > 0) {
-                      // Mode incrémental : récupère toutes les parties jouées depuis la dernière partie synchronisée
                       const newGames = [];
                       const minIdx = Math.max(0, archives.length - 6);
 
@@ -2613,17 +2681,14 @@
                                   newGames.push(g);
                               }
                           }
-                          // Dès qu'on croise une partie déjà couverte par la dernière synchro, inutile de charger les mois plus anciens
                           if (reachedPreviousSync || newGames.length >= 15) break;
                       }
 
-                      // Analyse dans l'ordre chronologique (max 12 nouvelles parties d'un coup pour garder l'appli fluide)
                       gamesToAnalyze = newGames
                           .sort((a, b) => (b.end_time || 0) - (a.end_time || 0))
                           .slice(0, 12)
                           .reverse();
                   } else {
-                      // Première synchronisation ou Ré-analyse forcée : quotas initiaux (6 Rapides, 6 Blitz ou 3+3)
                       const needRapid = activeStyle === 'rapid' ? 6 : (activeStyle === 'both' ? 3 : 0);
                       const needBlitz = activeStyle === 'blitz' ? 6 : (activeStyle === 'both' ? 3 : 0);
                       let rapidGames = [];
@@ -2683,7 +2748,6 @@
                       return 0;
                   }
 
-                  // Une ou plusieurs nouvelles parties ont été détectées : on met aussi à jour les stats Chess.com si on était en mode silencieux
                   if (silent && !extractedStats) {
                       fetchChessComJson(`https://api.chess.com/pub/player/${encodeURIComponent(cleanUser)}/stats`)
                           .then(st => {
@@ -2697,7 +2761,7 @@
                   if (autoNoticeTimerRef.current) clearTimeout(autoNoticeTimerRef.current);
                   setScanStatus({
                       scanning: true,
-                      text: `${gamesToAnalyze.length} nouvelle(s) partie(s) détectée(s) — démarrage de Stockfish...`,
+                      text: `${gamesToAnalyze.length} partie(s) détectée(s) — démarrage de Stockfish...`,
                       progress: 10,
                       autoNotice: false
                   });
@@ -2705,11 +2769,8 @@
                   const eng = await createStockfishWorker();
                   tempWorker = eng.worker;
                   const isModernSf = Boolean(eng.engine && !eng.engine.includes('10'));
-                  const CC_DEPTH = isModernSf ? 14 : 10;         // tri rapide des coups de la partie
-                  const CC_CONFIRM_DEPTH = isModernSf ? 17 : 12; // confirmation haute profondeur de chaque gaffe
-                  const CC_MIN_DEPTH = 10;
-                  const CC_MAX_ALREADY_LOST = -220;              // écarte toute position déjà perdante (garantit jamais sous -3,0 pts)
-                  const CC_OK_TOLERANCE = 65;                    // accepte tout coup à moins de 0,65 pion du meilleur
+                  const TRIAGE_DEPTH = isModernSf ? 11 : 9;
+                  const CC_MAX_ALREADY_LOST = -220;
 
                   if (forceRescan) {
                       localStorage.removeItem(lastSyncKey);
@@ -2728,11 +2789,11 @@
                       const isBlitz = g.time_class === 'blitz';
                       const cadenceLabel = isBlitz ? 'Blitz' : 'Rapide';
 
-                      // Réinitialise la table de hachage Stockfish entre deux parties
                       tempWorker.postMessage('ucinewgame');
 
                       const isUserWhite = g.white?.username?.toLowerCase() === cleanUser;
                       const userColor = isUserWhite ? 'w' : 'b';
+                      const sgn = userColor === 'w' ? 1 : -1;
                       const oppName = isUserWhite ? g.black?.username : g.white?.username;
                       const oppRating = isUserWhite ? g.black?.rating : g.white?.rating;
                       const userRating = (isUserWhite ? g.white?.rating : g.black?.rating) || ratedState.elo || 1900;
@@ -2753,61 +2814,61 @@
                               autoNotice: false
                           });
 
-                          const beforeEval = await evalPositionWithWorker(tempWorker, plies[i].fenBefore, CC_DEPTH, 1, 5000);
-                          if (!beforeEval.bestMove || beforeEval.bestMove === plies[i].moveUci) continue;
-                          if (beforeEval.depth < CC_MIN_DEPTH) continue;
+                          // Passe 1 : pré-filtrage rapide pour repérer les candidats
+                          const triageBefore = await evalCanonicalWithWorker(tempWorker, plies[i].fenBefore, { depth: TRIAGE_DEPTH, resetHash: false, timeoutMs: 6000 });
+                          if (!triageBefore.bestUci || triageBefore.bestUci === plies[i].moveUci) continue;
+                          const triageScoreBefore = sgn * triageBefore.cp;
+                          if (triageScoreBefore < -260) continue;
 
-                          const sgn = userColor === 'w' ? 1 : -1;
-                          const userScoreBefore = sgn * beforeEval.cp;
-                          if (userScoreBefore < CC_MAX_ALREADY_LOST) continue;
+                          const triageAfter = await evalCanonicalWithWorker(tempWorker, plies[i].fenAfter, { depth: TRIAGE_DEPTH, resetHash: false, timeoutMs: 6000 });
+                          const triageScoreAfter = sgn * triageAfter.cp;
+                          if ((triageScoreBefore - triageScoreAfter) < 135 || triageScoreAfter >= 420) continue;
 
-                          const afterEval = await evalPositionWithWorker(tempWorker, plies[i].fenAfter, CC_DEPTH, 1, 5000);
-                          if (afterEval.depth < CC_MIN_DEPTH) continue;
-                          const userScoreAfter = sgn * afterEval.cp;
-                          const drop = userScoreBefore - userScoreAfter;
+                          // Passe 2 : évaluation canonique stricte (strictement identique au panneau d'analyse Stockfish 19)
+                          const deepBefore = await evalCanonicalWithWorker(tempWorker, plies[i].fenBefore, {
+                              depth: SF_CANONICAL_DEPTH,
+                              resetHash: true,
+                              timeoutMs: 25000
+                          });
+                          if (!deepBefore.bestUci || deepBefore.bestUci === plies[i].moveUci) continue;
+                          if (deepBefore.depth < 12) continue;
 
-                          if (drop >= 180 && userScoreAfter < 380) {
-                              // Confirmation profonde à profondeur 17 sur les 5 meilleurs coups
-                              const deepBefore = await evalPositionWithWorker(tempWorker, plies[i].fenBefore, CC_CONFIRM_DEPTH, 5, 10000);
-                              if (deepBefore.depth < CC_MIN_DEPTH || !deepBefore.bestMove) continue;
-                              if (deepBefore.bestMove === plies[i].moveUci) continue;
+                          const deepScoreBefore = sgn * deepBefore.cp;
+                          if (deepScoreBefore < CC_MAX_ALREADY_LOST) continue;
 
-                              const deepScoreBefore = sgn * deepBefore.cp;
-                              // Si à profondeur 17 la position était en réalité déjà perdante, on l'ignore
-                              if (deepScoreBefore < CC_MAX_ALREADY_LOST) continue;
+                          const deepAfter = await evalCanonicalWithWorker(tempWorker, plies[i].fenAfter, {
+                              depth: isModernSf ? 14 : 11,
+                              resetHash: true,
+                              timeoutMs: 15000
+                          });
+                          const deepScoreAfter = sgn * deepAfter.cp;
+                          const trueDrop = deepScoreBefore - deepScoreAfter;
+                          if (trueDrop < 180 || deepScoreAfter >= 380) continue;
 
-                              const trueDrop = deepScoreBefore - userScoreAfter;
-                              if (trueDrop < 180) continue;
+                          const puzId = `cc_${(g.uuid || g.end_time || gIdx)}_${i}`;
+                          const bestSanWithNum = formatPV(plies[i].fenBefore, deepBefore.bestUci);
+                          const autoThemes = i > 56 ? ['endgame'] : [];
+                          const playedSanFr = toFrenchSAN(plies[i].moveSan);
+                          const dropLabel = (deepBefore.evalStr.includes('M') && !deepAfter.evalStr.includes('M'))
+                              ? 'Mat manqué'
+                              : `-${(Math.min(1500, trueDrop) / 100).toFixed(1)} pts`;
 
-                              const confirmedBest = deepBefore.bestMove;
-                              const refScore = deepBefore.top.length > 0 ? (sgn * deepBefore.top[0].cp) : deepScoreBefore;
-                              let okMoves = deepBefore.top
-                                  .filter(l => (sgn * l.cp) >= refScore - CC_OK_TOLERANCE && l.move !== plies[i].moveUci)
-                                  .map(l => l.move);
-                              if (!okMoves.includes(confirmedBest)) okMoves.unshift(confirmedBest);
-
-                              const puzId = `cc_${(g.uuid || g.end_time || gIdx)}_${i}`;
-                              const bestSan = formatPV(plies[i].fenBefore, confirmedBest);
-                              const pvLine = formatPV(plies[i].fenBefore, deepBefore.pv || confirmedBest);
-                              const autoThemes = i > 56 ? ['endgame'] : [];
-                              const playedSanFr = toFrenchSAN(plies[i].moveSan);
-
-                              gameBlunders.push({
-                                  id: puzId,
-                                  gameKey: gKey,
-                                  gameHeader: `[${cadenceLabel}] vs ${oppName} (${oppRating})`,
-                                  playedUci: plies[i].moveUci,
-                                  playedSan: playedSanFr,
-                                  elo: userRating,
-                                  fen: plies[i - 1].fenBefore,
-                                  moves: [plies[i - 1].moveUci, confirmedBest],
-                                  okMoves: okMoves,
-                                  color: userColor,
-                                  themes: autoThemes,
-                                  mastered: false,
-                                  explanation: `[${cadenceLabel}] vs ${oppName} (${oppRating}) | -${(trueDrop / 100).toFixed(1)} pts\nJoué : ${playedSanFr} — Meilleur : ${bestSan} (${pvLine})`
-                              });
-                          }
+                          gameBlunders.push({
+                              id: puzId,
+                              gameKey: gKey,
+                              gameHeader: `[${cadenceLabel}] vs ${oppName} (${oppRating})`,
+                              playedUci: plies[i].moveUci,
+                              playedSan: playedSanFr,
+                              elo: userRating,
+                              fen: plies[i - 1].fenBefore,
+                              moves: [plies[i - 1].moveUci, deepBefore.bestUci],
+                              color: userColor,
+                              themes: autoThemes,
+                              mastered: false,
+                              sfTag: isModernSf ? 'sf19_canonical_d16' : 'sf10_canonical_d16',
+                              sfCanonical: deepBefore,
+                              explanation: `[${cadenceLabel}] vs ${oppName} (${oppRating}) | ${dropLabel}\nJoué : ${playedSanFr} — Meilleur : ${bestSanWithNum} (${deepBefore.pvStr})`
+                          });
                       }
 
                       totalNewBlunders += gameBlunders.length;
@@ -2835,18 +2896,14 @@
                       }
                   }
 
-                  if (isModernSf) {
-                      localStorage.setItem('tactic_cc_sf19_v2', 'true');
-                  }
-
                   const finalSavedTs = parseInt(localStorage.getItem(lastSyncKey) || '0', 10) || 0;
                   if (maxWindowEndTime > finalSavedTs) {
                       localStorage.setItem(lastSyncKey, String(maxWindowEndTime));
                   }
 
                   const summaryMsg = totalNewBlunders > 0
-                      ? `${gamesToAnalyze.length} nouvelle(s) partie(s) Chess.com analysée(s) : +${totalNewBlunders} gaffe(s) ajoutée(s) à votre série en cours !`
-                      : `${gamesToAnalyze.length} nouvelle(s) partie(s) Chess.com analysée(s) : aucune gaffe détectée !`;
+                      ? `${gamesToAnalyze.length} partie(s) Chess.com analysée(s) : +${totalNewBlunders} gaffe(s) ajoutée(s) à votre série !`
+                      : `${gamesToAnalyze.length} partie(s) Chess.com analysée(s) : aucune gaffe détectée !`;
 
                   setScanStatus({
                       scanning: false,
@@ -3148,6 +3205,10 @@
           }, [chessComUser, view, isPaused, gameMode, isPracticeMode, routineSession?.phase, woodpeckerState?.currentCycle, showOnboarding]);
 
           // INITIALISATION DE FIREBASE ET STOCKFISH
+          const engineWorkerRef = useRef(null);
+          const engineNameRef = useRef('');
+          const puzzleLoadIdRef = useRef(0);
+
           useEffect(() => {
             const initApp = async () => {
                 if (!window.Chess) {
@@ -3175,9 +3236,6 @@
                         }
                         setIsResourcesLoaded(true);
                     } else {
-                        // Firebase injoignable (hors ligne, réseau filtré, navigateur restrictif...) :
-                        // on démarre quand même après 4 s, sans classement en ligne. Le reste de l'appli
-                        // fonctionne en local. Si Firebase arrive plus tard, la connexion se fait alors.
                         waitedForFirebaseMs += 100;
                         if (waitedForFirebaseMs === 4000) {
                             console.warn('Firebase indisponible : démarrage sans classement en ligne.');
@@ -3189,7 +3247,8 @@
 
                 try {
                     const eng = await createStockfishWorker();
-                    attachAnalysisListener(eng.worker);
+                    engineWorkerRef.current = eng.worker;
+                    engineNameRef.current = eng.engine;
                     setEngineName(eng.engine);
                     setEngineWorker(eng.worker);
                 } catch (err) {
@@ -3200,51 +3259,16 @@
 
             const saved = localStorage.getItem('chessDaily_history_elo');
             if (saved) setHistory(JSON.parse(saved));
-            
+
             const savedSurv = localStorage.getItem('chessSurvival_history');
             if (savedSurv) setSurvivalHistory(JSON.parse(savedSurv));
 
             return () => {
-                if (engineWorker) engineWorker.terminate();
+                if (engineWorkerRef.current) {
+                    try { engineWorkerRef.current.terminate(); } catch (e) {}
+                }
             };
           }, []);
-		  
-		  const attachAnalysisListener = (worker) => {
-              worker.onmessage = (e) => {
-                  const line = e.data;
-                  if (typeof line === 'string' && line.startsWith('info depth') && line.includes('score') && line.includes(' pv ')) {
-                      const depthMatch = line.match(/depth (\d+)/);
-                      if ((depthMatch && parseInt(depthMatch[1], 10) >= 2) || line.includes('score mate')) {
-                          const isWhiteToMove = currentFenRef.current.includes(' w ');
-                          let scoreStr = '';
-                          const cpMatch = line.match(/score cp (-?\d+)/);
-                          const mateMatch = line.match(/score mate (-?\d+)/);
-
-                          if (cpMatch) {
-                              let cp = parseInt(cpMatch[1], 10);
-                              if (!isWhiteToMove) cp = -cp;
-                              scoreStr = (cp > 0 ? '+' : '') + (cp / 100).toFixed(2);
-                          } else if (mateMatch) {
-                              let mate = parseInt(mateMatch[1], 10);
-                              if (!isWhiteToMove) mate = -mate;
-                              scoreStr = mate > 0 ? '+M' + mate : '-M' + Math.abs(mate);
-                          }
-
-                          const pvMatch = line.match(/ pv (.*)/);
-                          let pvStr = '';
-                          let bestUci = '';
-                          let bestSan = '';
-                          if (pvMatch) {
-                              const rawPv = pvMatch[1].trim();
-                              bestUci = rawPv.split(/\s+/)[0] || '';
-                              pvStr = formatPV(currentFenRef.current, rawPv);
-                              bestSan = formatBestMoveSAN(currentFenRef.current, bestUci);
-                          }
-                          setAnalysis({ eval: scoreStr, pv: pvStr, bestUci, bestSan });
-                      }
-                  }
-              };
-          };
 
           useEffect(() => {
               const activeList = gameMode === 'woodpecker' ? woodpeckerPuzzles : dailyPuzzles;
@@ -3252,8 +3276,8 @@
                   lastCompletedPuzzleRef.current = activeList[currentPuzzleIdx];
               }
           }, [puzzleState, currentPuzzleIdx, dailyPuzzles, woodpeckerPuzzles, gameMode]);
-		  
-		  // Si le mode correction/analyse s'ouvre alors qu'un moteur de repli était actif, retente Stockfish 19 en priorité
+
+          // Si l'analyse s'ouvre alors qu'un moteur de repli (SF10) était actif, retente Stockfish 19 en priorité
           useEffect(() => {
               if (!isAnalysisActive || !engineWorker || (engineName && !engineName.includes('10')) || !navigator.onLine) return;
               let cancelled = false;
@@ -3265,7 +3289,9 @@
                           return;
                       }
                       if (eng.engine !== engineName) {
-                          attachAnalysisListener(eng.worker);
+                          CANONICAL_SF_CACHE.clear();
+                          engineWorkerRef.current = eng.worker;
+                          engineNameRef.current = eng.engine;
                           setEngineWorker(prev => {
                               if (prev) { try { prev.terminate(); } catch (e) {} }
                               return eng.worker;
@@ -3279,31 +3305,134 @@
               return () => { cancelled = true; };
           }, [isAnalysisActive, engineWorker, engineName]);
 
+          // Panneau d'analyse libre : utilise exactement le même protocole canonique (ucinewgame + MultiPV 1 + depth 16)
           useEffect(() => {
               currentFenRef.current = currentFen;
 
-              if (isAnalysisActive && !isAnimating && engineWorker && currentFen) {
-                  if (window.Chess) {
-                      try {
-                          const chk = new window.Chess(currentFen);
-                          if (chk.in_checkmate()) {
-                              const mateScore = chk.turn() === 'w' ? '-Mat' : '+Mat';
-                              setAnalysis({ eval: mateScore, pv: 'Échec et mat — utilisez ← pour analyser les coups précédents' });
-                              engineWorker.postMessage('stop');
-                              return;
-                          }
-                          if (chk.in_draw() || chk.in_stalemate()) {
-                              setAnalysis({ eval: '0.00', pv: 'Position nulle / Pat' });
-                              engineWorker.postMessage('stop');
-                              return;
-                          }
-                      } catch (e) {}
-                  }
-                  setAnalysis({ eval: '...', pv: 'Calcul de la meilleure suite...' });
-                  engineWorker.postMessage('stop');
-                  engineWorker.postMessage(`position fen ${currentFen}`);
-                  engineWorker.postMessage('go depth 18');
+              if (!isAnalysisActive || isAnimating || !engineWorker || !currentFen) {
+                  return;
               }
+
+              if (window.Chess) {
+                  try {
+                      const chk = new window.Chess(currentFen);
+                      if (chk.in_checkmate()) {
+                          const mateScore = chk.turn() === 'w' ? '-Mat' : '+Mat';
+                          setAnalysis({ eval: mateScore, pv: 'Échec et mat — utilisez ← pour analyser les coups précédents', bestUci: '', bestSan: '' });
+                          engineWorker.postMessage('stop');
+                          return;
+                      }
+                      if (chk.in_draw() || chk.in_stalemate()) {
+                          setAnalysis({ eval: '0.00', pv: 'Position nulle / Pat', bestUci: '', bestSan: '' });
+                          engineWorker.postMessage('stop');
+                          return;
+                      }
+                  } catch (e) {}
+              }
+
+              const targetFen = currentFen;
+
+              if (CANONICAL_SF_CACHE.has(targetFen)) {
+                  const cached = CANONICAL_SF_CACHE.get(targetFen);
+                  engineWorker.postMessage('stop');
+                  setAnalysis({
+                      eval: cached.evalStr,
+                      pv: cached.pvStr,
+                      bestUci: cached.bestUci,
+                      bestSan: cached.bestSan
+                  });
+                  return;
+              }
+
+              let cancelled = false;
+              let phase = 'sync';
+              let latest = null;
+              const isWhite = targetFen.split(' ')[1] === 'w';
+
+              setAnalysis({ eval: '...', pv: 'Calcul de la meilleure suite...', bestUci: '', bestSan: '' });
+
+              const onMsg = (e) => {
+                  if (cancelled) return;
+                  const line = e.data;
+                  if (typeof line !== 'string') return;
+
+                  if (phase === 'sync') {
+                      if (line.startsWith('readyok')) {
+                          phase = 'search';
+                          engineWorker.postMessage(`position fen ${targetFen}`);
+                          engineWorker.postMessage(`go depth ${SF_CANONICAL_DEPTH}`);
+                      }
+                      return;
+                  }
+
+                  if (line.startsWith('info') && line.includes(' score ') && line.includes(' pv ')) {
+                      if (line.includes('lowerbound') || line.includes('upperbound')) return;
+                      const d = parseInt((line.match(/ depth (\d+)/) || [0, '0'])[1], 10);
+                      if (d < 2 && !line.includes('score mate')) return;
+
+                      const cpM = line.match(/ score cp (-?\d+)/);
+                      const mateM = line.match(/ score mate (-?\d+)/);
+                      let cpVal = 0;
+                      let evalStr = '';
+                      if (cpM) {
+                          let rawCp = parseInt(cpM[1], 10);
+                          if (!isWhite) rawCp = -rawCp;
+                          cpVal = rawCp;
+                          evalStr = (rawCp > 0 ? '+' : '') + (rawCp / 100).toFixed(2);
+                      } else if (mateM) {
+                          let rawMate = parseInt(mateM[1], 10);
+                          if (!isWhite) rawMate = -rawMate;
+                          cpVal = rawMate > 0 ? (10000 - Math.abs(rawMate) * 10) : (-10000 + Math.abs(rawMate) * 10);
+                          evalStr = rawMate > 0 ? `+M${rawMate}` : `-M${Math.abs(rawMate)}`;
+                      } else {
+                          return;
+                      }
+
+                      const pvUci = line.split(' pv ')[1].trim();
+                      const bestUci = pvUci.split(/\s+/)[0] || '';
+                      const pvStr = formatPV(targetFen, pvUci);
+                      const bestSan = formatBestMoveSAN(targetFen, bestUci);
+
+                      latest = { cp: cpVal, evalStr, pvUci, pvStr, bestMove: bestUci, bestUci, bestSan, depth: d };
+                      setAnalysis({ eval: evalStr, pv: pvStr, bestUci, bestSan });
+                  } else if (line.startsWith('bestmove')) {
+                      const parts = line.split(/\s+/);
+                      const bm = (parts[1] && parts[1] !== '(none)') ? parts[1] : '';
+                      if (latest) {
+                          const finalBestUci = bm || latest.bestUci;
+                          const finalPvUci = (finalBestUci && latest.bestUci !== finalBestUci) ? finalBestUci : latest.pvUci;
+                          const finalResult = {
+                              ...latest,
+                              pvUci: finalPvUci,
+                              pvStr: finalBestUci ? formatPV(targetFen, finalPvUci) : latest.pvStr,
+                              bestMove: finalBestUci || null,
+                              bestUci: finalBestUci,
+                              bestSan: finalBestUci ? formatBestMoveSAN(targetFen, finalBestUci) : latest.bestSan
+                          };
+                          setAnalysis({
+                              eval: finalResult.evalStr,
+                              pv: finalResult.pvStr,
+                              bestUci: finalResult.bestUci,
+                              bestSan: finalResult.bestSan
+                          });
+                          if (finalResult.bestUci && finalResult.depth >= Math.min(SF_CANONICAL_DEPTH, 12)) {
+                              CANONICAL_SF_CACHE.set(targetFen, finalResult);
+                          }
+                      }
+                  }
+              };
+
+              engineWorker.addEventListener('message', onMsg);
+              engineWorker.postMessage('stop');
+              engineWorker.postMessage('ucinewgame');
+              engineWorker.postMessage('setoption name MultiPV value 1');
+              engineWorker.postMessage('isready');
+
+              return () => {
+                  cancelled = true;
+                  engineWorker.removeEventListener('message', onMsg);
+                  try { engineWorker.postMessage('stop'); } catch (e) {}
+              };
           }, [currentFen, isAnalysisActive, isAnimating, engineWorker]);
 
           const databasesRef = useRef(databases);
@@ -3417,6 +3546,16 @@
           useEffect(() => {
               globalTimeRef.current = globalTime;
           }, [globalTime]);
+		  
+		  // Synchronise le temps restant du Puzzle Rush dès qu'on quitte l'échiquier (Pause / Accueil)
+          useEffect(() => {
+              if (view !== 'playing' && gameMode === 'rush' && rushStateRef.current?.status === 'playing') {
+                  saveRushState(prev => (prev && prev.status === 'playing')
+                      ? { ...prev, timeRemaining: globalTimeRef.current }
+                      : prev
+                  );
+              }
+          }, [view, gameMode]);
 
           useEffect(() => {
               const saveRemainingOnHide = () => {
@@ -3511,6 +3650,23 @@
                               } catch (e) {}
                               return nextTime;
                           }
+						  if (gameMode === 'rush') {
+                              const nextTime = Math.max(0, prev - 1);
+                              try {
+                                  const raw = localStorage.getItem('tactic_rush_session');
+                                  if (raw) {
+                                      const parsed = JSON.parse(raw);
+                                      parsed.timeRemaining = nextTime;
+                                      if (nextTime <= 0) parsed.status = 'completed';
+                                      localStorage.setItem('tactic_rush_session', JSON.stringify(parsed));
+                                  }
+                              } catch (e) {}
+                              if (nextTime <= 0) {
+                                  setTimeout(() => handleTimeOut(), 0);
+                                  return 0;
+                              }
+                              return nextTime;
+                          }
                           if ((gameMode === 'woodpecker' && woodpeckerState?.currentCycle === 1) || ['survival', 'themes', 'chesscom', 'routine'].includes(gameMode)) {
                               return prev + 1;
                           }
@@ -3521,6 +3677,7 @@
                           return prev - 1;
                       });
                   }
+				  
 
                   setCurrentPuzzleTime(prev => {
                       if (prev < 600) activeBoardSecBufferRef.current += 1;
@@ -3643,7 +3800,7 @@
 
          const handleTimeOut = () => {
 			setIsPaused(true);
-			if (gameMode === 'rush') { finishRush(rushState.score); return; }
+			if (gameMode === 'rush') { finishRush(rushStateRef.current?.score ?? rushState.score); return; }
 			setPuzzleState('failed');
 			const failedActivePuz = gameMode === 'woodpecker' ? woodpeckerPuzzles[currentPuzzleIdx] : dailyPuzzles[currentPuzzleIdx];
 			recordThemeOutcome(failedActivePuz, false);
@@ -3738,13 +3895,18 @@
 
           const initPuzzle = (idx, puzList = dailyPuzzles) => {
             const puz = puzList[idx];
-            if(!puz) return;
+            if (!puz) return;
+
+            puzzleLoadIdRef.current += 1;
+            const loadId = puzzleLoadIdRef.current;
 
             const newGame = new window.Chess(puz.fen);
             if (initialMoveTimeout.current) clearTimeout(initialMoveTimeout.current);
 
             setIsAnalysisActive(false);
-            if (engineWorker) engineWorker.postMessage('stop');
+            if (engineWorkerRef.current) {
+                try { engineWorkerRef.current.postMessage('stop'); } catch (e) {}
+            }
 
             setSlideAnim(null);
             setWrongMoveSquare(null);
@@ -3761,9 +3923,14 @@
             setIsPaused(true);
             setIsAnimating(true);
 
-            initialMoveTimeout.current = setTimeout(() => {
+            initialMoveTimeout.current = setTimeout(async () => {
+              if (puzzleLoadIdRef.current !== loadId) return;
               const firstMoveUci = puz.moves[0];
-              const firstMove = newGame.move({ from: firstMoveUci.substring(0, 2), to: firstMoveUci.substring(2, 4), promotion: firstMoveUci.length === 5 ? firstMoveUci[4] : 'q' });
+              const firstMove = newGame.move({
+                  from: firstMoveUci.substring(0, 2),
+                  to: firstMoveUci.substring(2, 4),
+                  promotion: firstMoveUci.length === 5 ? firstMoveUci[4] : 'q'
+              });
 
               if (firstMove) {
                  triggerSlide(firstMoveUci.substring(0, 2), firstMoveUci.substring(2, 4));
@@ -3772,9 +3939,67 @@
                  else playSound('move');
               }
 
-              setCurrentFen(newGame.fen());
+              const puzzleFen = newGame.fen();
+              setCurrentFen(puzzleFen);
               setHistoryIndex(1);
               setMaxHistoryIndex(1);
+
+              // Garantit que toute gaffe Chess.com ouverte a strictement la 1re ligne de Stockfish 19 en cache et comme solution
+              if (puz.id?.startsWith('cc_')) {
+                  if (puz.sfTag === 'sf19_canonical_d16' && puz.sfCanonical?.bestUci) {
+                      CANONICAL_SF_CACHE.set(puzzleFen, puz.sfCanonical);
+                      setCurrentLine([firstMoveUci, puz.sfCanonical.bestUci]);
+                  } else {
+                      let tempW = null;
+                      try {
+                          let worker = engineWorkerRef.current;
+                          if (!worker) {
+                              const eng = await createStockfishWorker();
+                              tempW = eng.worker;
+                              worker = tempW;
+                          }
+                          const canonical = await evalCanonicalWithWorker(worker, puzzleFen, {
+                              depth: SF_CANONICAL_DEPTH,
+                              resetHash: true
+                          });
+                          if (puzzleLoadIdRef.current !== loadId) return;
+
+                          if (canonical && canonical.bestUci) {
+                              const syncedMoves = [firstMoveUci, canonical.bestUci];
+                              const expLines = (puz.explanation || '').split('\n');
+                              const headerLine = expLines[0] || (puz.gameHeader || 'Partie Chess.com');
+                              const bestSanWithNum = formatPV(puzzleFen, canonical.bestUci);
+                              const newExplanation = `${headerLine}\n${puz.playedSan ? `Joué : ${puz.playedSan} — ` : ''}Meilleur : ${bestSanWithNum} (${canonical.pvStr})`;
+                              const isModern = !(engineNameRef.current || '').includes('10');
+
+                              const updatedPuz = {
+                                  ...puz,
+                                  moves: syncedMoves,
+                                  explanation: newExplanation,
+                                  sfTag: isModern ? 'sf19_canonical_d16' : 'sf10_canonical_d16',
+                                  sfCanonical: canonical
+                              };
+
+                              setCurrentLine(syncedMoves);
+                              setDailyPuzzles(prev => prev.map(item => item?.id === updatedPuz.id ? updatedPuz : item));
+                              setChessComPuzzles(prev => {
+                                  const next = prev.map(item => item?.id === updatedPuz.id ? updatedPuz : item);
+                                  localStorage.setItem('tactic_chesscom_puzzles', JSON.stringify(next));
+                                  return next;
+                              });
+                              saveChessComSession(prev => prev ? ({
+                                  ...prev,
+                                  puzzles: (prev.puzzles || []).map(item => item?.id === updatedPuz.id ? updatedPuz : item)
+                              }) : prev);
+                          }
+                      } catch (e) {
+                      } finally {
+                          if (tempW) { try { tempW.terminate(); } catch (e) {} }
+                      }
+                  }
+              }
+
+              if (puzzleLoadIdRef.current !== loadId) return;
               setIsPaused(false);
               setIsAnimating(false);
             }, 350);
@@ -3800,20 +4025,59 @@
 
               setSurvivalPuzzles(tiers);
               setDailyPuzzles(tiers);
-              setRushState({ score: 0, mistakes: 0 });
+              saveRushState({
+                  status: 'playing',
+                  score: 0,
+                  mistakes: 0,
+                  currentIndex: 0,
+                  timeRemaining: 180,
+                  puzzles: tiers
+              });
               setCurrentPuzzleIdx(0);
               setGlobalTime(180);
               setView('playing');
               initPuzzle(0, tiers);
           };
 
+          const resumeRushPhase = () => {
+              const curr = rushStateRef.current || rushState;
+              if (
+                  !curr ||
+                  curr.status !== 'playing' ||
+                  !Array.isArray(curr.puzzles) ||
+                  curr.puzzles.length === 0 ||
+                  (curr.timeRemaining ?? 0) <= 0 ||
+                  (curr.mistakes || 0) >= 3
+              ) {
+                  startRushPhase();
+                  return;
+              }
+              const list = curr.puzzles;
+              const resumeIdx = Math.min(curr.currentIndex || 0, list.length - 1);
+              const remaining = Math.max(1, curr.timeRemaining ?? 180);
+
+              setSurvivalPuzzles(list);
+              setDailyPuzzles(list);
+              setCurrentPuzzleIdx(resumeIdx);
+              setGlobalTime(remaining);
+              setView('playing');
+              initPuzzle(resumeIdx, list);
+          };
+
           const finishRush = (finalScore) => {
-			  recordModeSessionComplete('rush', { score: finalScore });
+              const resolvedScore = typeof finalScore === 'number' ? finalScore : (rushStateRef.current?.score || 0);
+              saveRushState(prev => ({
+                  ...prev,
+                  status: 'completed',
+                  score: resolvedScore,
+                  timeRemaining: 0
+              }));
+              recordModeSessionComplete('rush', { score: resolvedScore });
               setIsAnalysisActive(false);
               if (engineWorker) engineWorker.postMessage('stop');
               setIsPaused(true);
               setView('summary');
-              pushRushScoreToFirebase(finalScore);
+              pushRushScoreToFirebase(resolvedScore);
           };
 
           const startSurvivalPhase = async () => {
@@ -4101,15 +4365,26 @@
                 }
             } else if (gameMode === 'rush') {
                 playSound('fail');
-                setRushState(prev => {
-                    const newMistakes = prev.mistakes + 1;
-                    if (newMistakes >= 3) {
-                        setTimeout(() => finishRush(prev.score), 1000);
-                    } else {
-                        setTimeout(() => { setIsAnimating(false); nextPuzzle(); }, 200);
-                    }
-                    return { ...prev, mistakes: newMistakes };
-                });
+                const curScore = rushStateRef.current?.score || 0;
+                const newMistakes = (rushStateRef.current?.mistakes || 0) + 1;
+                if (newMistakes >= 3) {
+                    saveRushState(prev => ({
+                        ...prev,
+                        status: 'completed',
+                        mistakes: newMistakes,
+                        timeRemaining: globalTimeRef.current
+                    }));
+                    setTimeout(() => finishRush(curScore), 1000);
+                } else {
+                    saveRushState(prev => ({
+                        ...prev,
+                        status: 'playing',
+                        mistakes: newMistakes,
+                        currentIndex: currentPuzzleIdx + 1,
+                        timeRemaining: globalTimeRef.current
+                    }));
+                    setTimeout(() => { setIsAnimating(false); nextPuzzle(); }, 200);
+                }
                 return;
             }
 
@@ -4195,21 +4470,25 @@
                 return;
             }
 
-            // LOGIQUE NORMALE DU PUZZLE
+            // LOGIQUE STRICTE DU PUZZLE (100 % alignée sur la 1re ligne de Stockfish 19)
             const expectedUci = currentLine[historyIndex];
-            const puzForCheck = gameMode === 'woodpecker' ? woodpeckerPuzzles[currentPuzzleIdx] : dailyPuzzles[currentPuzzleIdx];
-            const acceptedUcis = (puzForCheck?.id?.startsWith('cc_') && Array.isArray(puzForCheck.okMoves) && puzForCheck.okMoves.length > 0 && historyIndex === 1)
-                ? puzForCheck.okMoves
-                : [expectedUci];
+            const isExpectedSquares = Boolean(
+                expectedUci &&
+                fromAlg === expectedUci.substring(0, 2) &&
+                toAlg === expectedUci.substring(2, 4)
+            );
+            const targetPromotion = (isExpectedSquares && expectedUci.length === 5) ? expectedUci[4] : 'q';
 
-            const fenBeforeMove = game.fen();
-            const moveAttempt = game.move({ from: fromAlg, to: toAlg, promotion: 'q' });
+            const moveAttempt = game.move({ from: fromAlg, to: toAlg, promotion: targetPromotion });
             if (moveAttempt === null) { setSelectedSquare(null); return; }
 
             if (viaDrag) setSlideAnim(null);
             else triggerSlide(fromAlg, toAlg);
 
-            if (acceptedUcis.some(u => fromAlg === u.substring(0, 2) && toAlg === u.substring(2, 4))) {
+            const currentPuzzle = gameMode === 'woodpecker' ? woodpeckerPuzzles[currentPuzzleIdx] : dailyPuzzles[currentPuzzleIdx];
+            const isImmediateCheckmate = Boolean(currentPuzzle?.id?.startsWith('cc_') && historyIndex === 1 && game.in_checkmate());
+
+            if (isExpectedSquares || isImmediateCheckmate) {
               if (game.in_check()) playSound('check');
               else if (moveAttempt.captured) playSound('capture');
               else playSound('move');
@@ -4220,15 +4499,18 @@
               setHistoryIndex(prev => prev + 1);
               setMaxHistoryIndex(prev => prev + 1);
 
-              const currentPuzzle = gameMode === 'woodpecker' ? woodpeckerPuzzles[currentPuzzleIdx] : dailyPuzzles[currentPuzzleIdx];
-              if (historyIndex + 1 === currentPuzzle.moves.length) {
+              if (historyIndex + 1 >= currentPuzzle.moves.length || isImmediateCheckmate) {
                 handlePuzzleEnd('solved');
               } else {
                 setIsPaused(true);
                 setIsAnimating(true);
                 setTimeout(() => {
                   const oppUci = currentPuzzle.moves[historyIndex + 1];
-                  const oppMove = game.move({ from: oppUci.substring(0, 2), to: oppUci.substring(2, 4), promotion: oppUci.length === 5 ? oppUci[4] : 'q' });
+                  const oppMove = game.move({
+                      from: oppUci.substring(0, 2),
+                      to: oppUci.substring(2, 4),
+                      promotion: oppUci.length === 5 ? oppUci[4] : 'q'
+                  });
 
                   if (oppMove) {
                       triggerSlide(oppUci.substring(0, 2), oppUci.substring(2, 4));
@@ -4241,80 +4523,11 @@
                   setHistoryIndex(prev => prev + 1);
                   setMaxHistoryIndex(prev => prev + 1);
 
-                  if (historyIndex + 2 === currentPuzzle.moves.length) handlePuzzleEnd('solved');
+                  if (historyIndex + 2 >= currentPuzzle.moves.length) handlePuzzleEnd('solved');
                   else { setIsPaused(false); setIsAnimating(false); }
                 }, 260);
               }
             } else {
-              const playedUci4 = fromAlg + toAlg;
-              const origBlunder4 = (puzForCheck?.playedUci || '').substring(0, 4);
-              const isCcPuzzle = Boolean(puzForCheck?.id?.startsWith('cc_') && historyIndex === 1);
-
-              // Un coup qui fait échec et mat est immédiatement gagnant
-              if (isCcPuzzle && game.in_checkmate()) {
-                  playSound('check');
-                  setWrongMoveSquare(null);
-                  setCurrentFen(game.fen());
-                  setSelectedSquare(null);
-                  setHistoryIndex(prev => prev + 1);
-                  setMaxHistoryIndex(prev => prev + 1);
-                  handlePuzzleEnd('solved');
-                  return;
-              }
-
-              // Vérification en direct par Stockfish 19 (profondeur 17) avant de refuser un coup sur une gaffe Chess.com
-              if (isCcPuzzle && engineWorker && playedUci4 !== origBlunder4) {
-                  const fenAfterMove = game.fen();
-                  const sgn = puzForCheck.color === 'w' ? 1 : -1;
-                  setIsAnimating(true);
-                  setCurrentFen(fenAfterMove);
-                  setSelectedSquare(null);
-
-                  (async () => {
-                      try {
-                          const evBefore = await evalPositionWithWorker(engineWorker, fenBeforeMove, 17, 1, 3500);
-                          let isAcceptedBySf19 = Boolean(
-                              evBefore.bestMove && evBefore.bestMove.substring(0, 4) === playedUci4
-                          );
-
-                          if (!isAcceptedBySf19 && evBefore.depth >= 10) {
-                              const evAfter = await evalPositionWithWorker(engineWorker, fenAfterMove, 16, 1, 3000);
-                              const bestScore = sgn * evBefore.cp;
-                              const userMoveScore = sgn * evAfter.cp;
-                              if ((bestScore - userMoveScore) <= 65 || (userMoveScore >= 350 && bestScore < 900)) {
-                                  isAcceptedBySf19 = true;
-                              }
-                          }
-
-                          if (isAcceptedBySf19) {
-                              if (game.in_check()) playSound('check');
-                              else if (moveAttempt.captured) playSound('capture');
-                              else playSound('move');
-
-                              setWrongMoveSquare(null);
-                              setHistoryIndex(prev => prev + 1);
-                              setMaxHistoryIndex(prev => prev + 1);
-                              setIsAnimating(false);
-                              handlePuzzleEnd('solved');
-                              return;
-                          }
-
-                          const updatedLine = (evBefore.bestMove && evBefore.bestMove !== currentLine[1])
-                              ? [currentLine[0], evBefore.bestMove]
-                              : null;
-
-                          playSound('fail');
-                          setWrongMoveSquare(toAlg);
-                          animateSolutionAndFail(true, updatedLine);
-                      } catch (err) {
-                          playSound('fail');
-                          setWrongMoveSquare(toAlg);
-                          animateSolutionAndFail(true);
-                      }
-                  })();
-                  return;
-              }
-
               playSound('fail');
               setWrongMoveSquare(toAlg);
               setCurrentFen(game.fen());
@@ -4565,7 +4778,13 @@
 
             if (gameMode === 'rush') {
                 if (status === 'solved') {
-                    setRushState(prev => ({ ...prev, score: prev.score + 1 }));
+                    saveRushState(prev => ({
+                        ...prev,
+                        status: 'playing',
+                        score: (prev.score || 0) + 1,
+                        currentIndex: currentPuzzleIdx + 1,
+                        timeRemaining: globalTimeRef.current
+                    }));
                     setIsAnimating(true);
                     playSound('success');
                     initialMoveTimeout.current = setTimeout(() => {
@@ -4701,7 +4920,19 @@
             }
 
             if (gameMode === 'rush') {
-                initPuzzle(nextIdx, survivalPuzzles);
+                const list = (survivalPuzzles && survivalPuzzles.length > 0)
+                    ? survivalPuzzles
+                    : (rushStateRef.current?.puzzles || dailyPuzzles);
+                if (nextIdx >= list.length) {
+                    finishRush(rushStateRef.current?.score || 0);
+                } else {
+                    saveRushState(prev => ({
+                        ...prev,
+                        currentIndex: nextIdx,
+                        timeRemaining: globalTimeRef.current
+                    }));
+                    initPuzzle(nextIdx, list);
+                }
                 return;
             }
 
@@ -4833,7 +5064,7 @@
                   selector: '[data-tour="today-routine"]',
                   badge: 'Rituel quotidien',
                   title: 'Votre séance Objectif Elo',
-                  text: "Choisissez Format Court ou Format Long pour enchaîner les 4 étapes guidées (échauffement, calcul profond, faiblesses et finales). Juste à côté : le Défi 5 minutes et vos gaffes Chess.com."
+                  text: "Limité à 1 session par jour : choisissez Format Court ou Format Long pour enchaîner les 4 étapes guidées (échauffement, calcul profond, faiblesses et finales). Juste à côté : le Défi 5 minutes et vos gaffes Chess.com."
               },
               {
                   id: 'modes',
@@ -4864,38 +5095,48 @@
           const [tourStep, setTourStep] = useState(null);
           const [tourRect, setTourRect] = useState(null);
 
-          const startGuidedTour = () => {
-              setShowSettings(false);
-              setView('home');
-              setHomeTab('today');
-              setShowOtherModes(false);
-              setTourRect(null);
-              setTourStep(0);
-          };
-
           const closeGuidedTour = () => {
               setTourStep(null);
               setTourRect(null);
               setHomeTab('today');
               localStorage.setItem('tactic_tour_done', 'true');
+              document.documentElement.style.overflow = '';
+              document.body.style.overflow = '';
+              document.body.style.touchAction = '';
               setTimeout(() => window.scrollTo({ top: 0, behavior: 'smooth' }), 40);
           };
 
-          // Bloque totalement le scroll (souris, clavier et tactile mobile) pendant la visite guidée
+          // Change l'onglet et l'étape dans le même rendu React (évite tout décalage entre deux étapes)
+          const goToTourStep = (nextIdx) => {
+              const target = GUIDED_TOUR_STEPS[nextIdx];
+              if (!target) {
+                  closeGuidedTour();
+                  return;
+              }
+              if (document.activeElement && typeof document.activeElement.blur === 'function') {
+                  document.activeElement.blur();
+              }
+              setView('home');
+              setHomeTab(target.tab);
+              if (target.id === 'modes') setShowOtherModes(false);
+              setTourStep(nextIdx);
+          };
+
+          const startGuidedTour = () => {
+              setShowSettings(false);
+              setTourRect(null);
+              goToTourStep(0);
+          };
+
+          // Bloque le scroll manuel pendant la visite guidée
           useEffect(() => {
               if (tourStep === null) return;
-
-              const prevHtmlOverflow = document.documentElement.style.overflow;
-              const prevBodyOverflow = document.body.style.overflow;
-              const prevBodyTouchAction = document.body.style.touchAction;
 
               document.documentElement.style.overflow = 'hidden';
               document.body.style.overflow = 'hidden';
               document.body.style.touchAction = 'none';
 
-              const preventScroll = (e) => {
-                  e.preventDefault();
-              };
+              const preventScroll = (e) => { e.preventDefault(); };
               const preventScrollKeys = (e) => {
                   if ([' ', 'PageUp', 'PageDown', 'Home', 'End', 'ArrowUp', 'ArrowDown'].includes(e.key)) {
                       e.preventDefault();
@@ -4907,36 +5148,38 @@
               window.addEventListener('keydown', preventScrollKeys);
 
               return () => {
-                  document.documentElement.style.overflow = prevHtmlOverflow;
-                  document.body.style.overflow = prevBodyOverflow;
-                  document.body.style.touchAction = prevBodyTouchAction;
+                  document.documentElement.style.overflow = '';
+                  document.body.style.overflow = '';
+                  document.body.style.touchAction = '';
                   window.removeEventListener('wheel', preventScroll);
                   window.removeEventListener('touchmove', preventScroll);
                   window.removeEventListener('keydown', preventScrollKeys);
               };
           }, [tourStep !== null]);
 
-          // Déclenchement automatique unique après la fenêtre "Bonjour et bienvenue"
+          // Lancement automatique après l'écran de bienvenue (laisse le clavier mobile se refermer proprement)
           useEffect(() => {
               if (!showOnboarding && view === 'home' && tourStep === null && !localStorage.getItem('tactic_tour_done')) {
+                  if (document.activeElement && typeof document.activeElement.blur === 'function') {
+                      document.activeElement.blur();
+                  }
+                  window.scrollTo(0, 0);
                   const t = setTimeout(() => {
-                      setHomeTab('today');
-                      setShowOtherModes(false);
-                      setTourStep(0);
-                  }, 320);
+                      goToTourStep(0);
+                  }, 420);
                   return () => clearTimeout(t);
               }
           }, [showOnboarding, view]);
 
-          // Changement d'onglet automatique, centrage de la cible, clavier et mesure du cadre Projecteur
-          useEffect(() => {
+          // Mesure synchrone avant peinture écran (useLayoutEffect) pour un affichage centré dès la 1re milliseconde
+          const useTourLayoutEffect = React.useLayoutEffect || useEffect;
+          useTourLayoutEffect(() => {
               if (tourStep === null) return;
               const step = GUIDED_TOUR_STEPS[tourStep];
               if (!step) return;
 
               if (view !== 'home') setView('home');
               if (homeTab !== step.tab) setHomeTab(step.tab);
-              if (step.id === 'modes') setShowOtherModes(false);
 
               const measureTarget = (doScroll = false) => {
                   const el = document.querySelector(step.selector);
@@ -4945,10 +5188,21 @@
                       return;
                   }
                   if (doScroll) {
+                      const prevHtmlOv = document.documentElement.style.overflow;
+                      const prevBodyOv = document.body.style.overflow;
                       document.documentElement.style.overflow = '';
                       document.body.style.overflow = '';
-                      if (step.id === 'header') {
+
+                      const isMobileView = (window.innerWidth || 390) < 768;
+                      if (step.id === 'header' || (isMobileView && (step.id === 'today' || step.id === 'modes'))) {
                           window.scrollTo(0, 0);
+                      } else if (isMobileView) {
+                          // Sur téléphone, cale le haut de la section juste sous le header pour qu'elle reste visible au-dessus de l'encart centré
+                          const headerEl = document.querySelector('[data-tour="header"]');
+                          const headerH = headerEl ? headerEl.getBoundingClientRect().height : 112;
+                          const rect = el.getBoundingClientRect();
+                          const targetY = Math.max(0, window.scrollY + rect.top - (headerH + 12));
+                          window.scrollTo(0, targetY);
                       } else {
                           const rect = el.getBoundingClientRect();
                           const topOffset = rect.height < window.innerHeight - 120
@@ -4957,34 +5211,41 @@
                           const targetY = Math.max(0, window.scrollY + rect.top - topOffset);
                           window.scrollTo(0, targetY);
                       }
-                      document.documentElement.style.overflow = 'hidden';
-                      document.body.style.overflow = 'hidden';
+
+                      document.documentElement.style.overflow = prevHtmlOv || 'hidden';
+                      document.body.style.overflow = prevBodyOv || 'hidden';
                   }
                   const r = el.getBoundingClientRect();
                   setTourRect({ top: r.top, left: r.left, width: r.width, height: r.height });
               };
 
-              const t1 = setTimeout(() => measureTarget(true), 80);
-              const t2 = setTimeout(() => measureTarget(false), 260);
+              // Mesure immédiate avant affichage + recalage après la fin du fondu d'onglet (160 ms)
+              measureTarget(true);
+              const t1 = setTimeout(() => measureTarget(false), 180);
 
               const onViewportChange = () => measureTarget(false);
               const onTourKey = (e) => {
                   if (e.key === 'Escape') closeGuidedTour();
                   else if (e.key === 'ArrowRight') {
                       if (tourStep >= GUIDED_TOUR_STEPS.length - 1) closeGuidedTour();
-                      else setTourStep(s => s + 1);
+                      else goToTourStep(tourStep + 1);
                   } else if (e.key === 'ArrowLeft' && tourStep > 0) {
-                      setTourStep(s => Math.max(0, s - 1));
+                      goToTourStep(Math.max(0, tourStep - 1));
                   }
               };
 
               window.addEventListener('resize', onViewportChange);
+              if (window.visualViewport) {
+                  window.visualViewport.addEventListener('resize', onViewportChange);
+              }
               window.addEventListener('keydown', onTourKey);
 
               return () => {
                   clearTimeout(t1);
-                  clearTimeout(t2);
                   window.removeEventListener('resize', onViewportChange);
+                  if (window.visualViewport) {
+                      window.visualViewport.removeEventListener('resize', onViewportChange);
+                  }
                   window.removeEventListener('keydown', onTourKey);
               };
           }, [tourStep, homeTab, view]);
@@ -4996,8 +5257,9 @@
 
               const totalSteps = GUIDED_TOUR_STEPS.length;
               const isLast = tourStep === totalSteps - 1;
-              const vw = window.innerWidth || 390;
+              const vw = document.documentElement.clientWidth || window.innerWidth || 390;
               const vh = window.innerHeight || 780;
+              const isMobile = vw < 768;
               const pad = 6;
 
               const hasTarget = tourRect && tourRect.width > 0 && tourRect.height > 0;
@@ -5014,33 +5276,106 @@
                   WebkitBackdropFilter: 'blur(3.5px)'
               };
 
-              // Position intelligente de la bulle explicative (sous la cible, au-dessus, ou ancrée en bas sur petit écran)
-              const cardW = Math.min(368, vw - 24);
-              const estCardH = 215;
-              const targetCenterX = hasTarget ? (holeLeft + holeW / 2) : (vw / 2);
-              const cardLeft = Math.max(12, Math.min(vw - cardW - 12, targetCenterX - cardW / 2));
+              // Sur téléphone (ou s'il manque de place sur ordinateur), centrage parfait au milieu de l'écran via Flexbox
+              const estCardH = 220;
+              const desktopHasVerticalRoom = !isMobile && hasTarget && (
+                  (vh - holeBottom >= estCardH + 16) || (holeTop >= estCardH + 16)
+              );
+              const useCenteredFlex = isMobile || !desktopHasVerticalRoom;
 
-              let cardStyle = { width: `${cardW}px`, left: `${cardLeft}px` };
-              if (!hasTarget) {
-                  cardStyle = { width: `${cardW}px`, left: '50%', top: '50%', transform: 'translate(-50%, -50%)' };
-              } else if (vh - holeBottom >= estCardH + 16) {
-                  cardStyle.top = `${holeBottom + 12}px`;
-              } else if (holeTop >= estCardH + 16) {
-                  cardStyle.bottom = `${vh - holeTop + 12}px`;
-              } else {
-                  cardStyle.bottom = '16px';
+              let desktopCardStyle = null;
+              if (!useCenteredFlex) {
+                  const cardW = Math.min(368, vw - 24);
+                  const targetCenterX = holeLeft + holeW / 2;
+                  const cardLeft = Math.max(12, Math.min(vw - cardW - 12, targetCenterX - cardW / 2));
+                  desktopCardStyle = { width: `${cardW}px`, left: `${cardLeft}px` };
+                  if (vh - holeBottom >= estCardH + 16) {
+                      desktopCardStyle.top = `${holeBottom + 12}px`;
+                  } else {
+                      desktopCardStyle.bottom = `${vh - holeTop + 12}px`;
+                  }
               }
+
+              const tourCardContent = (
+                  <>
+                      <div className="flex items-start justify-between gap-2">
+                          <div className="min-w-0">
+                              <span className="text-[10px] font-semibold uppercase tracking-wider text-amber-400 block">
+                                  Visite guidée · {tourStep + 1}/{totalSteps} · {step.badge}
+                              </span>
+                              <h3 className="text-base font-bold text-slate-100 mt-0.5">
+                                  {step.title}
+                              </h3>
+                          </div>
+                          <button
+                              type="button"
+                              onClick={closeGuidedTour}
+                              title="Fermer la visite guidée"
+                              className="p-1 rounded-lg text-slate-400 hover:text-slate-100 hover:bg-slate-800 transition shrink-0"
+                          >
+                              <IconX size={16} />
+                          </button>
+                      </div>
+
+                      <p className="text-xs text-slate-300 leading-relaxed">
+                          {step.text}
+                      </p>
+
+                      {/* Points d'avancement */}
+                      <div className="flex items-center gap-1.5">
+                          {GUIDED_TOUR_STEPS.map((s, idx) => (
+                              <span
+                                  key={s.id}
+                                  className={`h-1.5 rounded-full transition-all ${
+                                      idx === tourStep
+                                          ? 'w-5 bg-amber-400'
+                                          : (idx < tourStep ? 'w-2 bg-emerald-500' : 'w-2 bg-slate-700')
+                                  }`}
+                              />
+                          ))}
+                      </div>
+
+                      {/* Actions : Passer / Précédent / Suivant */}
+                      <div className="flex items-center justify-between gap-2 pt-1">
+                          <button
+                              type="button"
+                              onClick={closeGuidedTour}
+                              className="text-xs font-medium text-slate-400 hover:text-slate-200 px-2 py-1.5 rounded-lg transition"
+                          >
+                              Passer
+                          </button>
+                          <div className="flex items-center gap-2">
+                              {tourStep > 0 && (
+                                  <button
+                                      type="button"
+                                      onClick={() => goToTourStep(Math.max(0, tourStep - 1))}
+                                      className="px-3 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-200 text-xs font-semibold border border-slate-700 transition"
+                                  >
+                                      Précédent
+                                  </button>
+                              )}
+                              <button
+                                  type="button"
+                                  onClick={() => isLast ? closeGuidedTour() : goToTourStep(tourStep + 1)}
+                                  className="px-3.5 py-2 rounded-xl bg-amber-500 hover:bg-amber-400 text-slate-950 text-xs font-bold transition flex items-center gap-1"
+                              >
+                                  <span>{isLast ? "C'est parti !" : 'Suivant'}</span>
+                                  {!isLast && <IconArrowRight size={14} />}
+                              </button>
+                          </div>
+                      </div>
+                  </>
+              );
 
               return (
                   <div className="fixed inset-0 z-[270] pointer-events-auto touch-none overscroll-none">
-                      {/* Voile sombre flouté autour de la zone éclairée (4 volets pour ne pas flouter la cible) */}
+                      {/* Voile sombre flouté autour de la zone éclairée */}
                       {hasTarget ? (
                           <>
                               <div className="fixed left-0 right-0 top-0 transition-all duration-200" style={{ ...blurPanelStyle, height: `${holeTop}px` }} />
                               <div className="fixed left-0 right-0 bottom-0 transition-all duration-200" style={{ ...blurPanelStyle, top: `${holeBottom}px` }} />
                               <div className="fixed left-0 transition-all duration-200" style={{ ...blurPanelStyle, top: `${holeTop}px`, height: `${holeH}px`, width: `${holeLeft}px` }} />
                               <div className="fixed right-0 transition-all duration-200" style={{ ...blurPanelStyle, top: `${holeTop}px`, height: `${holeH}px`, left: `${holeRight}px` }} />
-                              {/* Halo ambre autour de l'élément mis en avant */}
                               <div
                                   className="fixed pointer-events-none rounded-2xl border-2 border-amber-400 transition-all duration-200"
                                   style={{
@@ -5056,78 +5391,31 @@
                           <div className="fixed inset-0" style={blurPanelStyle} />
                       )}
 
-                      {/* Bulle explicative */}
-                      <div
-                          className="fixed z-[275] bg-slate-900 border border-amber-500/60 rounded-2xl p-4 sm:p-5 shadow-2xl space-y-3.5 animate-view-fade"
-                          style={cardStyle}
-                      >
-                          <div className="flex items-start justify-between gap-2">
-                              <div className="min-w-0">
-                                  <span className="text-[10px] font-semibold uppercase tracking-wider text-amber-400 block">
-                                      Visite guidée · {tourStep + 1}/{totalSteps} · {step.badge}
-                                  </span>
-                                  <h3 className="text-base font-bold text-slate-100 mt-0.5">
-                                      {step.title}
-                                  </h3>
-                              </div>
-                              <button
-                                  type="button"
-                                  onClick={closeGuidedTour}
-                                  title="Fermer la visite guidée"
-                                  className="p-1 rounded-lg text-slate-400 hover:text-slate-100 hover:bg-slate-800 transition shrink-0"
+                      {/* Bulle explicative : centrée au milieu de l'écran sur mobile */}
+                      {useCenteredFlex ? (
+                          <div
+                              className="fixed inset-0 z-[275] flex items-center justify-center p-4 pointer-events-none"
+                              style={{
+                                  paddingTop: 'max(1rem, env(safe-area-inset-top, 0px))',
+                                  paddingBottom: 'max(1rem, env(safe-area-inset-bottom, 0px))'
+                              }}
+                          >
+                              <div
+                                  key={step.id}
+                                  className="pointer-events-auto w-full max-w-[360px] bg-slate-900 border border-amber-500/60 rounded-2xl p-4 sm:p-5 shadow-2xl space-y-3.5 animate-view-fade"
                               >
-                                  <IconX size={16} />
-                              </button>
-                          </div>
-
-                          <p className="text-xs text-slate-300 leading-relaxed">
-                              {step.text}
-                          </p>
-
-                          {/* Points d'avancement */}
-                          <div className="flex items-center gap-1.5">
-                              {GUIDED_TOUR_STEPS.map((s, idx) => (
-                                  <span
-                                      key={s.id}
-                                      className={`h-1.5 rounded-full transition-all ${
-                                          idx === tourStep
-                                              ? 'w-5 bg-amber-400'
-                                              : (idx < tourStep ? 'w-2 bg-emerald-500' : 'w-2 bg-slate-700')
-                                      }`}
-                                  />
-                              ))}
-                          </div>
-
-                          {/* Actions : Passer / Précédent / Suivant */}
-                          <div className="flex items-center justify-between gap-2 pt-1">
-                              <button
-                                  type="button"
-                                  onClick={closeGuidedTour}
-                                  className="text-xs font-medium text-slate-400 hover:text-slate-200 px-2 py-1.5 rounded-lg transition"
-                              >
-                                  Passer
-                              </button>
-                              <div className="flex items-center gap-2">
-                                  {tourStep > 0 && (
-                                      <button
-                                          type="button"
-                                          onClick={() => setTourStep(s => Math.max(0, s - 1))}
-                                          className="px-3 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-200 text-xs font-semibold border border-slate-700 transition"
-                                      >
-                                          Précédent
-                                      </button>
-                                  )}
-                                  <button
-                                      type="button"
-                                      onClick={() => isLast ? closeGuidedTour() : setTourStep(s => s + 1)}
-                                      className="px-3.5 py-2 rounded-xl bg-amber-500 hover:bg-amber-400 text-slate-950 text-xs font-bold transition flex items-center gap-1"
-                                  >
-                                      <span>{isLast ? "C'est parti !" : 'Suivant'}</span>
-                                      {!isLast && <IconArrowRight size={14} />}
-                                  </button>
+                                  {tourCardContent}
                               </div>
                           </div>
-                      </div>
+                      ) : (
+                          <div
+                              key={step.id}
+                              className="fixed z-[275] bg-slate-900 border border-amber-500/60 rounded-2xl p-4 sm:p-5 shadow-2xl space-y-3.5 animate-view-fade"
+                              style={desktopCardStyle}
+                          >
+                              {tourCardContent}
+                          </div>
+                      )}
                   </div>
               );
           };
@@ -5875,7 +6163,7 @@
                           <div className="flex justify-between items-center">
                               <div>
                                   <span className="text-[11px] font-semibold uppercase tracking-wider text-amber-400">Profil tactique</span>
-                                  <h3 className="text-base font-bold text-slate-100 mt-0.5">Forces & Fablesses</h3>
+                                  <h3 className="text-base font-bold text-slate-100 mt-0.5">Forces & Faiblesses</h3>
                               </div>
                               <span className="text-xs font-mono text-slate-500">{n} / 3 thèmes</span>
                           </div>
@@ -5917,7 +6205,7 @@
                       <div className="flex items-start justify-between gap-2 px-1 sm:px-0">
                           <div>
                               <span className="text-[11px] font-semibold uppercase tracking-wider text-amber-400">Profil tactique</span>
-                              <h3 className="text-base font-bold text-slate-100 mt-0.5">Forces & Fablesses</h3>
+                              <h3 className="text-base font-bold text-slate-100 mt-0.5">Forces & Faiblesses</h3>
                           </div>
                           <span className="text-xs font-mono text-slate-500 shrink-0">{n} pointes actives</span>
                       </div>
@@ -6084,6 +6372,14 @@
               const hasActiveRoutine = !doneToday && routineSession && routineSession.status === 'playing';
               const hasActiveThemes = themesSession && themesSession.status === 'playing';
               const hasActiveCC = Boolean(ccSeriesCounts); // une série de gaffes existe
+			  const hasActiveRush = Boolean(
+                  rushState &&
+                  rushState.status === 'playing' &&
+                  (rushState.mistakes || 0) < 3 &&
+                  (rushState.timeRemaining ?? 180) > 0 &&
+                  Array.isArray(rushState.puzzles) &&
+                  rushState.puzzles.length > 0
+              );
 
               const hKey = getHistoryKey(selectedDate);
               const historyDay = history[hKey];
@@ -6123,7 +6419,7 @@
                       key: 'routine',
                       title: `Objectif ${targetElo} elo`,
                       ranked: true,
-                      desc: 'Parcours guidé en 4 étapes : échauffement, calcul, faiblesses et finales',
+                      desc: '1 session par jour (courte ou longue) en 4 étapes : échauffement, calcul, faiblesses et finales',
                       Icon: IconTarget,
                       badge: hasActiveRoutine ? `Étape ${routineSession.phase}/${routineSession.phase4Puzzles ? 4 : 3}` : (doneToday ? 'Terminé' : null)
                   },
@@ -6414,11 +6710,14 @@
                                   <div data-tour="today-routine" className="lg:col-span-7 bg-slate-900/80 border border-slate-800 rounded-2xl p-5 sm:p-6 space-y-5">
                                       <div className="flex items-start justify-between gap-3">
                                           <div>
-                                              <span className="text-[11px] font-semibold uppercase tracking-wider text-amber-400">Entraînement structuré</span>
-                                              <h1 className="text-xl sm:text-2xl font-bold text-slate-100 mt-0.5">
-                                                  Objectif {targetElo} elo <span className="text-slate-500 font-normal mx-1">|</span> <span className="text-amber-400">Classé</span>
-                                              </h1>
-                                          </div>
+											<span className="text-[11px] font-semibold uppercase tracking-wider text-amber-400">Entraînement structuré · 1 session / jour</span>
+											<h1 className="text-xl sm:text-2xl font-bold text-slate-100 mt-0.5">
+												Objectif {targetElo} elo <span className="text-slate-500 font-normal mx-1">|</span> <span className="text-amber-400">Classé</span>
+											</h1>
+											<p className="text-xs text-slate-400 mt-1">
+												Limité à une séance par jour (Format Court ou Long) pour varier les modes d'entraînement.
+											</p>
+										  </div>
                                           <div className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full bg-slate-950 border border-slate-800 text-xs font-medium text-slate-300">
                                               <IconFlame size={14} className="text-amber-400" />
                                               <span className="font-mono font-bold text-slate-100">{routineConfig.streak}</span> j
@@ -6677,12 +6976,13 @@
                                       </div>
 
                                       {/* Carte 2 : Gaffes Chess.com (compteur cohérent + carrés visibles) */}
-                                      <div className="bg-slate-900/80 border border-slate-800 rounded-2xl p-5 space-y-3.5">
-                                          <div className="flex items-center justify-between">
-                                              <span className="text-xs font-semibold text-slate-200 flex items-center gap-2">
-                                                  <IconShield size={15} className="text-amber-400" /> Gaffes Chess.com
-                                              </span>
-                                              <span className="text-xs font-mono text-slate-400">
+                                      <div className="bg-slate-900/80 border border-slate-800 rounded-2xl p-5 space-y-4">
+                                          <div className="flex justify-between items-start gap-2">
+                                              <div>
+                                                  <span className="text-[11px] font-semibold uppercase tracking-wider text-amber-400">Corrections personnelles</span>
+                                                  <h2 className="text-lg font-bold text-slate-100 mt-0.5">Gaffes Chess.com</h2>
+                                              </div>
+                                              <span className="text-xs font-mono text-slate-400 shrink-0">
                                                   {unmasteredCount} à corriger / {ccSeriesTotal}
                                               </span>
                                           </div>
@@ -6762,14 +7062,286 @@
                                           const otherModes = MODES_CATALOG.filter(m => !m.ranked);
                                           const isOtherActive = otherModes.some(m => m.key === activeModeCard);
 
-                                          const renderModeCard = ({ key, title, ranked, desc, Icon, badge }) => {
+                                          const renderModeCard = ({ key, title, ranked, desc, Icon }) => {
                                               const active = activeModeCard === key;
-                                              return (
+
+                                              const selectCard = () => {
+                                                  setActiveModeCard(key);
+                                                  setGameMode(key);
+                                              };
+
+                                              const selectAndRun = (e, fn) => {
+                                                  e.stopPropagation();
+                                                  if (isLoadingDB) return;
+                                                  setActiveModeCard(key);
+                                                  setGameMode(key);
+                                                  fn();
+                                              };
+
+                                              const btnStartCls = "px-2.5 py-1 rounded-lg bg-amber-500 hover:bg-amber-400 active:scale-95 disabled:opacity-50 text-slate-950 font-bold text-[11px] transition inline-flex items-center gap-1 shrink-0 shadow-sm";
+                                              const btnInProgressCls = "px-2.5 py-1 rounded-lg bg-amber-500/15 hover:bg-amber-500/25 active:scale-95 disabled:opacity-50 text-amber-400 border border-amber-500/40 font-bold text-[11px] transition inline-flex items-center gap-1 shrink-0";
+                                              const btnDoneCls = "px-2.5 py-1 rounded-lg bg-emerald-500/15 text-emerald-400 border border-emerald-500/30 font-semibold text-[11px] inline-flex items-center gap-1 shrink-0";
+
+                                              const renderDoneBtn = () => (
                                                   <button
-                                                      key={key}
                                                       type="button"
-                                                      onClick={() => { setActiveModeCard(key); setGameMode(key); }}
-                                                      className={`w-full p-4 rounded-xl border text-left transition flex items-start gap-3.5 ${
+                                                      onClick={(e) => { e.stopPropagation(); selectCard(); }}
+                                                      className={btnDoneCls}
+                                                  >
+                                                      <IconCheck size={12} /> Terminé
+                                                  </button>
+                                              );
+
+                                              const renderQuickAction = () => {
+                                                  if (key === 'routine') {
+                                                      if (doneToday) return renderDoneBtn();
+                                                      if (routineSession && routineSession.status === 'playing') {
+                                                          return (
+                                                              <button
+                                                                  type="button"
+                                                                  disabled={isLoadingDB}
+                                                                  onClick={(e) => selectAndRun(e, () => resumeGuidedRoutine())}
+                                                                  className={btnInProgressCls}
+                                                              >
+                                                                  <IconPlay size={11} /> Reprendre
+                                                              </button>
+                                                          );
+                                                      }
+                                                      return (
+                                                          <div className="flex items-center gap-1.5 shrink-0" onClick={(e) => e.stopPropagation()}>
+                                                              <button
+                                                                  type="button"
+                                                                  disabled={isLoadingDB}
+                                                                  onClick={(e) => selectAndRun(e, () => startGuidedRoutine(30))}
+                                                                  className={btnStartCls}
+                                                              >
+                                                                  Court
+                                                              </button>
+                                                              <button
+                                                                  type="button"
+                                                                  disabled={isLoadingDB}
+                                                                  onClick={(e) => selectAndRun(e, () => startGuidedRoutine(45))}
+                                                                  className={btnStartCls}
+                                                              >
+                                                                  Long
+                                                              </button>
+                                                          </div>
+                                                      );
+                                                  }
+
+                                                  if (key === 'daily') {
+                                                      if (isCompleted) return renderDoneBtn();
+                                                      if (isStarted) {
+                                                          return (
+                                                              <button
+                                                                  type="button"
+                                                                  disabled={isLoadingDB}
+                                                                  onClick={(e) => selectAndRun(e, () => startPlayingPhase(false))}
+                                                                  className={btnInProgressCls}
+                                                              >
+                                                                  <IconPlay size={11} /> Reprendre
+                                                              </button>
+                                                          );
+                                                      }
+                                                      return (
+                                                          <button
+                                                              type="button"
+                                                              disabled={isLoadingDB}
+                                                              onClick={(e) => selectAndRun(e, () => startPlayingPhase(false))}
+                                                              className={btnStartCls}
+                                                          >
+                                                              <IconPlay size={11} /> Démarrer
+                                                          </button>
+                                                      );
+                                                  }
+
+                                                  if (key === 'themes') {
+                                                      if (hasActiveThemes) {
+                                                          return (
+                                                              <button
+                                                                  type="button"
+                                                                  disabled={isLoadingDB}
+                                                                  onClick={(e) => selectAndRun(e, () => resumeThemeSession())}
+                                                                  className={btnInProgressCls}
+                                                              >
+                                                                  <IconPlay size={11} /> Reprendre
+                                                              </button>
+                                                          );
+                                                      }
+                                                      return (
+                                                          <button
+                                                              type="button"
+                                                              disabled={isLoadingDB}
+                                                              onClick={(e) => selectAndRun(e, () => startThemeSession(selectedThemeKey))}
+                                                              className={btnStartCls}
+                                                          >
+                                                              <IconPlay size={11} /> Démarrer
+                                                          </button>
+                                                      );
+                                                  }
+
+                                                  if (key === 'woodpecker') {
+                                                      const lastCycleEntry = (woodpeckerState?.history || []).find(
+                                                          h => h.cycle === woodpeckerState?.currentCycle
+                                                      );
+                                                      const timedOutLast = Boolean(lastCycleEntry?.timeout);
+
+                                                      if (woodpeckerState && woodpeckerState.status === 'completed' && woodpeckerState.currentCycle >= 7 && !timedOutLast) {
+                                                          return renderDoneBtn();
+                                                      }
+                                                      if (woodpeckerState) {
+                                                          return (
+                                                              <button
+                                                                  type="button"
+                                                                  disabled={isLoadingDB}
+                                                                  onClick={(e) => selectAndRun(e, () =>
+                                                                      woodpeckerState.status === 'playing'
+                                                                          ? resumeWoodpecker()
+                                                                          : handleNextWoodpeckerCycle(timedOutLast)
+                                                                  )}
+                                                                  className={btnInProgressCls}
+                                                              >
+                                                                  <IconPlay size={11} /> Reprendre
+                                                              </button>
+                                                          );
+                                                      }
+                                                      return (
+                                                          <div className="flex items-center gap-1.5 shrink-0" onClick={(e) => e.stopPropagation()}>
+                                                              <button
+                                                                  type="button"
+                                                                  disabled={isLoadingDB}
+                                                                  onClick={(e) => selectAndRun(e, () => startWoodpeckerCycle(50))}
+                                                                  className={btnStartCls}
+                                                              >
+                                                                  50
+                                                              </button>
+                                                              <button
+                                                                  type="button"
+                                                                  disabled={isLoadingDB}
+                                                                  onClick={(e) => selectAndRun(e, () => startWoodpeckerCycle(100))}
+                                                                  className={btnStartCls}
+                                                              >
+                                                                  100
+                                                              </button>
+                                                          </div>
+                                                      );
+                                                  }
+
+                                                  if (key === 'chesscom') {
+                                                      const ccStarted = Boolean(
+                                                          unmasteredCount > 0 && (
+                                                              chessComSession?.status === 'playing' ||
+                                                              (ccSeriesCounts && (ccSeriesCounts.solved > 0 || ccSeriesCounts.failed > 0))
+                                                          )
+                                                      );
+                                                      const ccAllDone = (hasActiveCC || chessComPuzzles.length > 0) && unmasteredCount === 0;
+
+                                                      if (ccAllDone) return renderDoneBtn();
+                                                      if (ccStarted) {
+                                                          return (
+                                                              <button
+                                                                  type="button"
+                                                                  disabled={isLoadingDB}
+                                                                  onClick={(e) => selectAndRun(e, () => startChessComSession(true))}
+                                                                  className={btnInProgressCls}
+                                                              >
+                                                                  <IconPlay size={11} /> Reprendre
+                                                              </button>
+                                                          );
+                                                      }
+                                                      if (unmasteredCount > 0) {
+                                                          return (
+                                                              <button
+                                                                  type="button"
+                                                                  disabled={isLoadingDB}
+                                                                  onClick={(e) => selectAndRun(e, () => startChessComSession(true))}
+                                                                  className={btnStartCls}
+                                                              >
+                                                                  <IconPlay size={11} /> Démarrer
+                                                              </button>
+                                                          );
+                                                      }
+                                                      if (!hasSavedCCUser) {
+                                                          return (
+                                                              <button
+                                                                  type="button"
+                                                                  onClick={(e) => { e.stopPropagation(); setHomeTab('profile'); }}
+                                                                  className={btnInProgressCls}
+                                                              >
+                                                                  Configurer
+                                                              </button>
+                                                          );
+                                                      }
+                                                      return renderDoneBtn();
+                                                  }
+
+                                                  if (key === 'rush') {
+                                                      if (hasActiveRush) {
+                                                          return (
+                                                              <button
+                                                                  type="button"
+                                                                  disabled={isLoadingDB}
+                                                                  onClick={(e) => selectAndRun(e, () => resumeRushPhase())}
+                                                                  className={btnInProgressCls}
+                                                              >
+                                                                  <IconPlay size={11} /> Reprendre
+                                                              </button>
+                                                          );
+                                                      }
+                                                      return (
+                                                          <button
+                                                              type="button"
+                                                              disabled={isLoadingDB}
+                                                              onClick={(e) => selectAndRun(e, () => startRushPhase())}
+                                                              className={btnStartCls}
+                                                          >
+                                                              <IconPlay size={11} /> Démarrer
+                                                          </button>
+                                                      );
+                                                  }
+
+                                                  if (key === 'survival') {
+                                                      if (isCompletedSurv) return renderDoneBtn();
+                                                      if (hasPlayedSurv) {
+                                                          return (
+                                                              <button
+                                                                  type="button"
+                                                                  disabled={isLoadingDB}
+                                                                  onClick={(e) => selectAndRun(e, () => startSurvivalPhase())}
+                                                                  className={btnInProgressCls}
+                                                              >
+                                                                  <IconPlay size={11} /> Reprendre
+                                                              </button>
+                                                          );
+                                                      }
+                                                      return (
+                                                          <button
+                                                              type="button"
+                                                              disabled={isLoadingDB}
+                                                              onClick={(e) => selectAndRun(e, () => startSurvivalPhase())}
+                                                              className={btnStartCls}
+                                                          >
+                                                              <IconPlay size={11} /> Démarrer
+                                                          </button>
+                                                      );
+                                                  }
+
+                                                  return null;
+                                              };
+
+                                              return (
+                                                  <div
+                                                      key={key}
+                                                      role="button"
+                                                      tabIndex={0}
+                                                      onClick={selectCard}
+                                                      onKeyDown={(e) => {
+                                                          if (e.target === e.currentTarget && (e.key === 'Enter' || e.key === ' ')) {
+                                                              e.preventDefault();
+                                                              selectCard();
+                                                          }
+                                                      }}
+                                                      className={`w-full p-4 rounded-xl border text-left transition flex items-start gap-3.5 cursor-pointer ${
                                                           active
                                                               ? 'bg-slate-900 border-amber-500/70 shadow-sm'
                                                               : 'bg-slate-900/50 border-slate-800/90 hover:border-slate-700 hover:bg-slate-900/80'
@@ -6780,23 +7352,19 @@
                                                       </div>
                                                       <div className="flex-1 min-w-0">
                                                           <div className="flex items-center justify-between gap-2">
-                                                              <span className={`font-semibold text-sm truncate ${active ? 'text-slate-100' : 'text-slate-300'}`}>
+                                                              <span className={`font-semibold text-sm leading-snug min-w-0 ${active ? 'text-slate-100' : 'text-slate-300'}`}>
                                                                   {title}
                                                                   {ranked && (
-                                                                      <span className="font-semibold text-amber-400">
-                                                                          <span className="text-slate-500 mx-1.5 font-normal">|</span>Classé
+                                                                      <span className="font-semibold text-xs text-amber-400 whitespace-nowrap">
+                                                                          <span className="text-slate-500 mx-1 font-normal">|</span>Classé
                                                                       </span>
                                                                   )}
                                                               </span>
-                                                              {badge && (
-                                                                  <span className="px-2 py-0.5 rounded-full text-[10px] font-mono font-semibold bg-slate-950 border border-slate-800 text-amber-400 shrink-0">
-                                                                      {badge}
-                                                                  </span>
-                                                              )}
+                                                              {renderQuickAction()}
                                                           </div>
                                                           <p className="text-xs text-slate-400 mt-1 leading-snug">{desc}</p>
                                                       </div>
-                                                  </button>
+                                                  </div>
                                               );
                                           };
 
@@ -6868,11 +7436,14 @@
                                           <div className="space-y-5">
                                               <div className="flex items-start justify-between gap-3">
                                                   <div>
-                                                      <span className="text-[11px] font-semibold uppercase tracking-wider text-amber-400">Entraînement structuré</span>
-                                                      <h2 className="text-xl font-bold text-slate-100 mt-0.5">
-                                                          Objectif {targetElo} elo <span className="text-slate-500 font-normal mx-1">|</span> <span className="text-amber-400">Classé</span>
-                                                      </h2>
-                                                  </div>
+													<span className="text-[11px] font-semibold uppercase tracking-wider text-amber-400">Entraînement structuré · 1 session / jour</span>
+													<h2 className="text-xl font-bold text-slate-100 mt-0.5">
+														Objectif {targetElo} elo <span className="text-slate-500 font-normal mx-1">|</span> <span className="text-amber-400">Classé</span>
+													</h2>
+													<p className="text-xs text-slate-400 mt-1">
+														Limité à une séance par jour (Format Court ou Long) pour varier les modes d'entraînement.
+													</p>
+												  </div>
                                                   <div className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full bg-slate-950 border border-slate-800 text-xs font-medium text-slate-300">
                                                       <IconFlame size={14} className="text-amber-400" />
                                                       <span className="font-mono font-bold text-slate-100">{routineConfig.streak}</span> j
@@ -7209,7 +7780,7 @@
                                           <div className="space-y-5">
                                               <div className="flex justify-between items-start gap-2">
                                                   <div>
-                                                      <span className="text-[11px] font-semibold uppercase tracking-wider text-amber-400">Correction personnelle</span>
+                                                      <span className="text-[11px] font-semibold uppercase tracking-wider text-amber-400">Corrections personnelles</span>
                                                       <h2 className="text-xl font-bold text-slate-100 mt-0.5">Gaffes Chess.com</h2>
                                                   </div>
                                                   <span className="text-xs font-mono text-slate-400 shrink-0">
@@ -7387,9 +7958,50 @@
                                               <p className="text-xs text-slate-400 leading-relaxed">
                                                   Rampe progressive personnalisée autour de {ratedState.elo} Elo. Trois minutes au chronomètre, arrêt à la troisième erreur.
                                               </p>
-                                              <button onClick={() => { setGameMode('rush'); startRushPhase(); }} className="w-full py-3.5 bg-amber-500 hover:bg-amber-400 text-slate-950 rounded-xl font-bold text-sm transition flex justify-center items-center gap-2">
-                                                  <IconPlay size={16} /> Démarrer le Rush
-                                              </button>
+                                              {hasActiveRush ? (
+                                                  <div className="bg-slate-950/70 p-4 rounded-xl border border-slate-800 space-y-4">
+                                                      <div className="flex justify-between items-center text-xs">
+                                                          <span className="font-semibold text-amber-400">Session Rush en pause</span>
+                                                          <span className="font-mono text-slate-300">
+                                                              {formatTime(rushState.timeRemaining ?? 180)} restantes
+                                                          </span>
+                                                      </div>
+                                                      <div className="grid grid-cols-2 gap-2 text-center">
+                                                          <div className="bg-slate-900 border border-slate-800 rounded-xl py-2">
+                                                              <span className="text-[10px] uppercase text-slate-500 font-semibold block">Score actuel</span>
+                                                              <span className="text-sm font-mono font-bold text-emerald-400">{rushState.score || 0}</span>
+                                                          </div>
+                                                          <div className="bg-slate-900 border border-slate-800 rounded-xl py-2">
+                                                              <span className="text-[10px] uppercase text-slate-500 font-semibold block">Erreurs</span>
+                                                              <span className="text-sm font-mono font-bold text-rose-400">{rushState.mistakes || 0} / 3</span>
+                                                          </div>
+                                                      </div>
+                                                      <div className="flex flex-col sm:flex-row gap-2.5">
+                                                          <button
+                                                              type="button"
+                                                              onClick={() => { setGameMode('rush'); resumeRushPhase(); }}
+                                                              className="flex-1 py-3 bg-amber-500 hover:bg-amber-400 text-slate-950 rounded-xl font-bold text-sm transition flex items-center justify-center gap-2"
+                                                          >
+                                                              <IconPlay size={16} /> Reprendre la session
+                                                          </button>
+                                                          <button
+                                                              type="button"
+                                                              onClick={() => { setGameMode('rush'); startRushPhase(); }}
+                                                              className="py-3 px-4 bg-slate-900 hover:bg-slate-800 text-slate-400 hover:text-rose-300 rounded-xl font-semibold text-xs border border-slate-800 transition"
+                                                          >
+                                                              Recommencer
+                                                          </button>
+                                                      </div>
+                                                  </div>
+                                              ) : (
+                                                  <button
+                                                      type="button"
+                                                      onClick={() => { setGameMode('rush'); startRushPhase(); }}
+                                                      className="w-full py-3.5 bg-amber-500 hover:bg-amber-400 text-slate-950 rounded-xl font-bold text-sm transition flex justify-center items-center gap-2"
+                                                  >
+                                                      <IconPlay size={16} /> Démarrer le Puzzle Rush (3 min)
+                                                  </button>
+                                              )}
                                           </div>
                                       )}
 
@@ -8599,7 +9211,7 @@
                                           className="w-full py-3 bg-slate-800 hover:bg-slate-700 disabled:opacity-40 text-slate-100 border border-slate-700 rounded-xl font-semibold text-xs sm:text-sm transition flex items-center justify-center gap-2"
                                       >
                                           <IconRefresh size={15} className={scanStatus.scanning ? 'animate-spin text-amber-400' : ''} />
-                                          {scanStatus.scanning ? "Analyse Stockfish en cours..." : `Synchroniser mes nouvelles parties (${getPlayStyleLabel(playStylePref)})`}
+                                          {scanStatus.scanning ? "Analyse Stockfish en cours..." : `Synchroniser mes nouvelles parties`}
                                       </button>
 
                                       <div className="flex justify-between items-center text-[11px] text-slate-400 px-0.5">
