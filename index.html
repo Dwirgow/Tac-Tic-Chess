@@ -254,7 +254,8 @@
             900: "./900-1400-5000_problemes_aleatoires.csv",
             1400: "./1400-1900-5000_problemes_aleatoires.csv",
             1900: "./1900-2100-5000_problemes_aleatoires.csv",
-            2100: "./2100-2300-5000_problemes_aleatoires.csv"
+            2100: "./2100-2300-5000_problemes_aleatoires.csv",
+			2400: "./2400-2900-5000_problemes_aleatoires.csv"
         };
 
         const FALLBACK_DB = [
@@ -1352,7 +1353,7 @@
           const [isResourcesLoaded, setIsResourcesLoaded] = useState(false);
           const [isLoadingDB, setIsLoadingDB] = useState(false);
           
-          const [databases, setDatabases] = useState({ 400: [], 900: [], 1400: [], 1900: [], 2100: [] });
+          const [databases, setDatabases] = useState({ 400: [], 900: [], 1400: [], 1900: [], 2100: [], 2400: [] });
           const [selectedElo, setSelectedElo] = useState(1400); 
           
           const [fbDb, setFbDb] = useState(null);
