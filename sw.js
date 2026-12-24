@@ -1,4 +1,4 @@
-const CACHE_NAME = 'tactic-chess-v4';
+const CACHE_NAME = 'tactic-chess-v5';
 
 const APP_SHELL = [
   './',
