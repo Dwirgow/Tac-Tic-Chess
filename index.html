@@ -248,7 +248,7 @@
         // ============================================================================
         // 2. CONFIGURATION DES BASES DE DONNÉES PAR ELO
         // ============================================================================
-        const ELO_CATEGORIES = [400, 900, 1400, 1900, 2100];
+        const ELO_CATEGORIES = [400, 900, 1400, 1900, 2100, 2400];
         const ELO_URLS = {
             400: "./400-900-5000_problemes_aleatoires.csv",
             900: "./900-1400-5000_problemes_aleatoires.csv",
@@ -1349,6 +1349,20 @@
             }
             return parsedData.length > 0 ? parsedData : FALLBACK_DB;
         };
+		
+		const DAILY_DIVISIONS = [
+            { key: 'bronze', label: 'Bronze', range: '< 1000', center: 800, min: 0, max: 999 },
+            { key: 'argent', label: 'Argent', range: '1000–1399', center: 1200, min: 1000, max: 1399 },
+            { key: 'or', label: 'Or', range: '1400–1799', center: 1600, min: 1400, max: 1799 },
+            { key: 'platine', label: 'Platine', range: '1800–2199', center: 2000, min: 1800, max: 2199 },
+            { key: 'diamant', label: 'Diamant', range: '2200+', center: 2300, min: 2200, max: 9999 }
+        ];
+
+        const getDailyDivision = (elo) => {
+            const val = parseInt(elo, 10) || 1000;
+            return DAILY_DIVISIONS.find(d => val >= d.min && val <= d.max) || DAILY_DIVISIONS[0];
+        };
+		
         function App() {
           const [isResourcesLoaded, setIsResourcesLoaded] = useState(false);
           const [isLoadingDB, setIsLoadingDB] = useState(false);
@@ -1865,6 +1879,38 @@
               const shuffled = shuffleArray(pool, seedStr || `${Date.now()}_${Math.random()}`);
               return shuffled.slice(0, count);
           };
+		  
+		  // Divisions du Défi 5 minutes (5 problèmes identiques par division, rampe -150 à +150)
+          const [selectedLbDivision, setSelectedLbDivision] = useState(null);
+          const dailySessionDivisionRef = useRef(null);
+
+          const getLockedDailyDivision = (dateStr = selectedDate) => {
+              const savedDivKey = history[getHistoryKey(dateStr)]?.division;
+              if (savedDivKey) {
+                  const found = DAILY_DIVISIONS.find(d => d.key === savedDivKey);
+                  if (found) return found;
+              }
+              return getDailyDivision(ratedState.elo);
+          };
+
+          const currentDailyDivision = getLockedDailyDivision(selectedDate);
+
+          const pickDailyDivisionPuzzles = (allDbs, dateStr, divisionObj) => {
+              const offsets = [-150, -75, 0, 75, 150];
+              const usedIds = [];
+              return offsets.map((off, idx) => {
+                  const aim = Math.max(450, divisionObj.center + off);
+                  const [picked] = pickCustomPuzzles(allDbs, {
+                      targetElo: aim,
+                      spread: 85,
+                      count: 1,
+                      seedStr: `daily_${dateStr}_div_${divisionObj.key}_p${idx + 1}`,
+                      excludeIds: usedIds
+                  });
+                  if (picked?.id) usedIds.push(picked.id);
+                  return picked;
+              }).filter(Boolean);
+          };
 
           // Persistance dans localStorage (conservée d'un jour sur l'autre)
           const routineSessionRef = useRef(routineSession);
@@ -1903,6 +1949,7 @@
           // 1. STATISTIQUES GLOBALES (TOUS MODES & TOUS ELO CONFONDUS) & PAR THÈME
           const recordThemeOutcome = (puzzle, isSolved, modeKey = gameMode) => {
               if (!puzzle) return;
+              if (modeKey === 'daily' && isPracticeMode) return;
 
               const nowTs = Date.now();
               const guardKey = `${modeKey}_${currentPuzzleIdx}_${puzzle.id || ''}_${isSolved ? '1' : '0'}`;
@@ -2097,30 +2144,47 @@
           };
 
           // 2. ÉVOLUTION DE L'ELO PERSONNEL
+          const ratedStateRef = useRef(ratedState);
+          useEffect(() => {
+              ratedStateRef.current = ratedState;
+          }, [ratedState]);
+
+          const dailyEloDeltaRef = useRef(0);
+          const [dailyEloDelta, setDailyEloDelta] = useState(0);
+
           const updateTacticalElo = (puzzle, isSolved) => {
-              if (!puzzle) return;
-              const puzElo = puzzle.elo || ratedState.elo || DEFAULT_START_ELO;
-              setRatedState(prev => {
-                  const expected = 1 / (1 + Math.pow(10, (puzElo - prev.elo) / 400));
-                  const playedCount = prev.played || 0;
-                  const K = (!prev.calibratedFromChessCom && playedCount < 10) ? 64 : (playedCount < 25 ? 32 : 20);
-                  let delta = Math.round(K * ((isSolved ? 1 : 0) - expected));
-                  if (isSolved && delta < 2) delta = 2;
-                  if (!isSolved && delta > -2) delta = -2;
-                  const newElo = Math.max(400, prev.elo + delta);
-                  const next = {
-                      ...prev,
-                      elo: newElo,
-                      peakElo: Math.max(prev.peakElo || newElo, newElo),
-                      played: playedCount + 1,
-                      solved: (prev.solved || 0) + (isSolved ? 1 : 0),
-                      lastDelta: delta,
-                      history: [...(prev.history || [newElo]).slice(-39), newElo],
-                      seenIds: [...(prev.seenIds || []).slice(-300), puzzle.id]
-                  };
-                  localStorage.setItem('tactic_rated_state', JSON.stringify(next));
-                  return next;
-              });
+              if (!puzzle) return 0;
+              const prev = ratedStateRef.current || ratedState;
+              const puzElo = puzzle.elo || prev.elo || DEFAULT_START_ELO;
+              const expected = 1 / (1 + Math.pow(10, (puzElo - prev.elo) / 400));
+              const playedCount = prev.played || 0;
+              const K = (!prev.calibratedFromChessCom && playedCount < 10) ? 64 : (playedCount < 25 ? 32 : 20);
+              let delta = Math.round(K * ((isSolved ? 1 : 0) - expected));
+              if (isSolved && delta < 2) delta = 2;
+              if (!isSolved && delta > -2) delta = -2;
+              const newElo = Math.max(400, prev.elo + delta);
+              const actualDelta = newElo - prev.elo;
+
+              const next = {
+                  ...prev,
+                  elo: newElo,
+                  peakElo: Math.max(prev.peakElo || newElo, newElo),
+                  played: playedCount + 1,
+                  solved: (prev.solved || 0) + (isSolved ? 1 : 0),
+                  lastDelta: actualDelta,
+                  history: [...(prev.history || [newElo]).slice(-39), newElo],
+                  seenIds: [...(prev.seenIds || []).slice(-300), puzzle.id]
+              };
+              ratedStateRef.current = next;
+              localStorage.setItem('tactic_rated_state', JSON.stringify(next));
+              setRatedState(next);
+
+              if (gameMode === 'daily' && !isPracticeMode) {
+                  const nextDailyDelta = (dailyEloDeltaRef.current || 0) + actualDelta;
+                  dailyEloDeltaRef.current = nextDailyDelta;
+                  setDailyEloDelta(nextDailyDelta);
+              }
+              return actualDelta;
           };
 
           const recalibrateUserElo = (rawVal) => {
@@ -2191,26 +2255,54 @@
               return THEME_LABELS[filterKey]?.label || filterKey;
           };
 
-          const startThemeSession = async (filterKey = selectedThemeKey) => {
+          const startThemeSession = async (filterKey = selectedThemeKey, bucketTarget = null) => {
               const allDbs = await loadAllDatabases();
               let targetTags = [filterKey];
               if (filterKey === 'weak') targetTags = getWeakestThemes();
               else if (filterKey === 'palier2000') targetTags = activeTier.packThemes;
               else if (filterKey === 'finales') targetTags = ['endgame', 'rookEndgame', 'pawnEndgame', 'bishopEndgame', 'knightEndgame', 'queenEndgame'];
 
-              const sessionList = pickCustomPuzzles(allDbs, {
-                  targetElo: ratedState.elo,
-                  spread: 180,
+              const baseElo = ratedState.elo;
+              const aimElo = bucketTarget === 'comfort'
+                  ? Math.max(450, baseElo - 250)
+                  : (bucketTarget === 'challenge' ? baseElo + 250 : baseElo);
+              const aimSpread = bucketTarget ? 80 : 180;
+
+              const bucketFilter = (p) => {
+                  if (bucketTarget === 'comfort') return (p.elo || baseElo) < baseElo - 155;
+                  if (bucketTarget === 'challenge') return (p.elo || baseElo) > baseElo + 155;
+                  return true;
+              };
+
+              let sessionList = pickCustomPuzzles(allDbs, {
+                  targetElo: aimElo,
+                  spread: aimSpread,
                   count: 10,
-                  filterFn: (p) => (p.themes || []).some(t => targetTags.includes(t)),
+                  filterFn: (p) => (p.themes || []).some(t => targetTags.includes(t)) && bucketFilter(p),
                   excludeIds: ratedState.seenIds || []
               });
+
+              if (bucketTarget && sessionList.length < 10) {
+                  const existingIds = new Set(sessionList.map(p => p.id));
+                  const extra = pickCustomPuzzles(allDbs, {
+                      targetElo: aimElo,
+                      spread: aimSpread * 2,
+                      count: 10 - sessionList.length,
+                      filterFn: bucketFilter,
+                      excludeIds: [...(ratedState.seenIds || []), ...existingIds]
+                  });
+                  sessionList = [...sessionList, ...extra];
+              }
+
+              const customTitle = bucketTarget === 'comfort'
+                  ? 'Consolidation Confort (< Elo - 150)'
+                  : (bucketTarget === 'challenge' ? `Défi Cap ${targetElo} (> Elo + 150)` : getThemeTitle(filterKey));
 
               const sess = {
                   status: 'playing',
                   filterKey,
-                  title: getThemeTitle(filterKey),
-                  targetElo: ratedState.elo,
+                  title: customTitle,
+                  targetElo: aimElo,
                   puzzles: sessionList,
                   results: Array(sessionList.length).fill(null),
                   currentIndex: 0
@@ -2271,11 +2363,12 @@
               const stepCount = isLong ? 5 : 3;
               const userElo = ratedState.elo;
 
-              // Étape 1 : Échauffement fluide (~220 pts sous ton Elo, 3 min)
+              // Étape 1 : Échauffement fluide (~450 pts sous ton Elo, 1 à 2 coups max, 3 min)
               const warmupPool = pickCustomPuzzles(allDbs, {
-                  targetElo: Math.max(600, userElo - 220),
-                  spread: 200,
-                  count: 35,
+                  targetElo: Math.max(450, userElo - 450),
+                  spread: 130,
+                  count: 45,
+                  filterFn: (p) => Array.isArray(p.moves) && p.moves.length <= 4 && !(p.themes || []).some(t => t === 'long' || t === 'veryLong' || t === 'quietMove'),
                   excludeIds: (ratedState.seenIds || []).slice(-80)
               });
               const usedWarmupIds = warmupPool.map(p => p.id);
@@ -2868,6 +2961,9 @@
                               mastered: false,
                               sfTag: isModernSf ? 'sf19_canonical_d16' : 'sf10_canonical_d16',
                               sfCanonical: deepBefore,
+                              refutationPvUci: deepAfter.pvUci || deepAfter.bestUci || '',
+                              refutationPvStr: deepAfter.pvStr || '',
+                              refutationEval: deepAfter.evalStr || '',
                               explanation: `[${cadenceLabel}] vs ${oppName} (${oppRating}) | ${dropLabel}\nJoué : ${playedSanFr} — Meilleur : ${bestSanWithNum} (${deepBefore.pvStr})`
                           });
                       }
@@ -3507,14 +3603,21 @@
               localStorage.setItem('tactic_pieceTheme', t);
           };
 
-          // Génère (une seule fois par date) les 5 problèmes du Défi 5 minutes autour de ton Elo exact
+          // Génère (une seule fois par date et division) les 5 problèmes du Défi 5 minutes
           useEffect(() => {
               if (gameMode !== 'daily') return;
               const hKey = getHistoryKey(selectedDate);
               if (history[hKey]) setPuzzleTimes(history[hKey].times);
               else setPuzzleTimes([null, null, null, null, null]);
 
-              if (dailySets[selectedDate]?.puzzles?.length === 5) {
+              const divObj = getLockedDailyDivision(selectedDate);
+              const setKey = `${selectedDate}_${divObj.key}`;
+
+              if (dailySets[setKey]?.puzzles?.length === 5) {
+                  setDailyPuzzles(dailySets[setKey].puzzles);
+                  return;
+              }
+              if (history[hKey] && !history[hKey].division && dailySets[selectedDate]?.puzzles?.length === 5) {
                   setDailyPuzzles(dailySets[selectedDate].puzzles);
                   return;
               }
@@ -3522,16 +3625,18 @@
               const hasAllLoaded = ELO_CATEGORIES.every(c => databases[c] && databases[c].length > 0);
               if (!hasAllLoaded) return;
 
-              const generated = pickCustomPuzzles(databases, {
-                  targetElo: ratedState.elo,
-                  spread: 140,
-                  count: 5,
-                  seedStr: `daily_${selectedDate}_${ratedState.elo}`
-              });
-              if (generated.length > 0) {
+              const generated = pickDailyDivisionPuzzles(databases, selectedDate, divObj);
+              if (generated.length === 5) {
                   setDailyPuzzles(generated);
                   setDailySets(prev => {
-                      const next = { ...prev, [selectedDate]: { targetElo: ratedState.elo, puzzles: generated } };
+                      const next = {
+                          ...prev,
+                          [setKey]: {
+                              division: divObj.key,
+                              targetElo: divObj.center,
+                              puzzles: generated
+                          }
+                      };
                       localStorage.setItem('tactic_daily_sets', JSON.stringify(next));
                       return next;
                   });
@@ -3681,7 +3786,7 @@
 				  
 
                   setCurrentPuzzleTime(prev => {
-                      if (prev < 600) activeBoardSecBufferRef.current += 1;
+                      if (prev < 600 && !isDailyCorrection) activeBoardSecBufferRef.current += 1;
                       return prev + 1;
                   });
               }, 1000);
@@ -3714,16 +3819,21 @@
               : '';
           const effectiveDisplayName = linkedChessComUser || (username || '').trim() || 'Joueur Anonyme';
 
-          const saveScoreToFirebase = async (mergedTimes, customUsername = null) => {
+          const saveScoreToFirebase = async (mergedTimes, customUsername = null, customDivKey = null) => {
               const isCompleted = Array.isArray(mergedTimes) && mergedTimes.length === 5 && mergedTimes.every(t => t !== null && t !== undefined && t !== '');
               if (!fbUser || !fbDb || !window.FirebaseLib || !isCompleted) return;
               const isPerfect = mergedTimes.every(t => typeof t === 'number');
               const displayName = (customUsername ?? effectiveDisplayName ?? '').trim() || "Joueur Anonyme";
+              const divKey = customDivKey
+                  || dailySessionDivisionRef.current
+                  || history[getHistoryKey(selectedDate)]?.division
+                  || getDailyDivision(ratedState.elo).key;
               try {
                   const { doc, setDoc } = window.FirebaseLib;
-                  const docRef = doc(fbDb, 'artifacts', 'tacticchess', 'public', 'data', 'scores', `${selectedDate}_${fbUser.uid}`);
+                  const docRef = doc(fbDb, 'artifacts', 'tacticchess', 'public', 'data', 'scores', `${selectedDate}_${divKey}_${fbUser.uid}`);
                   await setDoc(docRef, {
                       date: selectedDate,
+                      division: divKey,
                       elo: ratedState.elo,
                       playerElo: ratedState.elo,
                       userId: fbUser.uid,
@@ -3767,24 +3877,31 @@
 
           const saveDailyProgress = (newTimes, timeRemaining = globalTime) => {
               if (isPracticeMode || gameMode !== 'daily') return;
-              
+
+              const currentDelta = dailyEloDeltaRef.current || 0;
+              const currentElo = (ratedStateRef.current || ratedState).elo;
+              const activeDivKey = dailySessionDivisionRef.current || getLockedDailyDivision(selectedDate).key;
+
               setHistory(prevHistory => {
                   const hKey = getHistoryKey(selectedDate);
-                  const newHistory = { 
-                      ...prevHistory, 
-                      [hKey]: { 
+                  const newHistory = {
+                      ...prevHistory,
+                      [hKey]: {
                           ...(prevHistory[hKey] || {}),
-                          times: newTimes, 
-                          officialTimes: newTimes, 
+                          division: activeDivKey,
+                          times: newTimes,
+                          officialTimes: newTimes,
                           remainingTime: timeRemaining,
+                          eloDelta: currentDelta,
+                          eloEnd: currentElo,
                           timestamp: Date.now(),
-						  puzzleDate: selectedDate				  
-                      } 
+                          puzzleDate: selectedDate
+                      }
                   };
                   localStorage.setItem('chessDaily_history_elo', JSON.stringify(newHistory));
                   return newHistory;
               });
-              saveScoreToFirebase(newTimes);
+              saveScoreToFirebase(newTimes, null, activeDivKey);
           };
 
           const saveSurvivalProgress = (score, status = 'playing') => {
@@ -3805,7 +3922,7 @@
 			setPuzzleState('failed');
 			const failedActivePuz = gameMode === 'woodpecker' ? woodpeckerPuzzles[currentPuzzleIdx] : dailyPuzzles[currentPuzzleIdx];
 			recordThemeOutcome(failedActivePuz, false);
-            if (gameMode === 'rated' || (gameMode === 'routine' && routineSession?.phase === 2)) {
+            if (shouldUpdateElo()) {
                 updateTacticalElo(failedActivePuz, false);
             }
             if (gameMode === 'routine' && routineSession?.phase === 1) {
@@ -3858,17 +3975,24 @@
               setIsFetchingLb(true);
               const { collection, onSnapshot } = window.FirebaseLib;
               const colRef = collection(fbDb, 'artifacts', 'tacticchess', 'public', 'data', 'scores');
+              const targetDivKey = (view === 'leaderboard' && selectedLbDivision)
+                  ? selectedLbDivision
+                  : currentDailyDivision.key;
 
               const unsubscribe = onSnapshot(colRef, (snapshot) => {
                   const allDocs = snapshot.docs.map(d => d.data());
                   const byUser = new Map();
                   allDocs
-                      .filter(s =>
-                          s.date === selectedDate &&
-                          Array.isArray(s.times) &&
-                          s.times.length === 5 &&
-                          s.times.every(t => t !== null && t !== undefined && t !== '')
-                      )
+                      .filter(s => {
+                          const scoreDiv = s.division || getDailyDivision(s.playerElo || s.elo).key;
+                          return (
+                              s.date === selectedDate &&
+                              scoreDiv === targetDivKey &&
+                              Array.isArray(s.times) &&
+                              s.times.length === 5 &&
+                              s.times.every(t => t !== null && t !== undefined && t !== '')
+                          );
+                      })
                       .forEach(s => {
                           const prev = byUser.get(s.userId);
                           if (!prev || (s.timestamp || 0) >= (prev.timestamp || 0)) {
@@ -3891,7 +4015,7 @@
               });
 
               return unsubscribe;
-          }, [view, selectedDate, fbDb, fbUser]);
+          }, [view, selectedDate, fbDb, fbUser, selectedLbDivision, currentDailyDivision.key]);
 
 
           const initPuzzle = (idx, puzList = dailyPuzzles) => {
@@ -4105,16 +4229,26 @@
 
           const startPlayingPhase = async (forcePractice = false) => {
               const allDbs = await loadAllDatabases();
-              let puzzlesForDay = dailySets[selectedDate]?.puzzles;
+              const existingDay = history[getHistoryKey(selectedDate)];
+              const lockedDiv = getLockedDailyDivision(selectedDate);
+              dailySessionDivisionRef.current = lockedDiv.key;
+              const setKey = `${selectedDate}_${lockedDiv.key}`;
+
+              let puzzlesForDay = dailySets[setKey]?.puzzles;
+              if ((!puzzlesForDay || puzzlesForDay.length < 5) && existingDay && !existingDay.division && dailySets[selectedDate]?.puzzles?.length === 5) {
+                  puzzlesForDay = dailySets[selectedDate].puzzles;
+              }
               if (!puzzlesForDay || puzzlesForDay.length < 5) {
-                  puzzlesForDay = pickCustomPuzzles(allDbs, {
-                      targetElo: ratedState.elo,
-                      spread: 140,
-                      count: 5,
-                      seedStr: `daily_${selectedDate}_${ratedState.elo}`
-                  });
+                  puzzlesForDay = pickDailyDivisionPuzzles(allDbs, selectedDate, lockedDiv);
                   setDailySets(prev => {
-                      const next = { ...prev, [selectedDate]: { targetElo: ratedState.elo, puzzles: puzzlesForDay } };
+                      const next = {
+                          ...prev,
+                          [setKey]: {
+                              division: lockedDiv.key,
+                              targetElo: lockedDiv.center,
+                              puzzles: puzzlesForDay
+                          }
+                      };
                       localStorage.setItem('tactic_daily_sets', JSON.stringify(next));
                       return next;
                   });
@@ -4131,6 +4265,12 @@
               );
               const practice = forcePractice || alreadyCompleted;
               setIsPracticeMode(practice);
+			  
+			  const savedDayDelta = (oldHistoryDay && typeof oldHistoryDay.eloDelta === 'number')
+                  ? oldHistoryDay.eloDelta
+                  : 0;
+              dailyEloDeltaRef.current = savedDayDelta;
+              setDailyEloDelta(savedDayDelta);
 
               let initialTimes = [null, null, null, null, null];
               let savedTime = 300;
@@ -4283,7 +4423,7 @@
             setIsPaused(true);
             setIsAnimating(true);
             setPuzzleState('failed');
-            recordDailyActivity(1);
+            if (!(gameMode === 'daily' && isPracticeMode)) recordDailyActivity(1);
 
             const failedActivePuz = gameMode === 'woodpecker' ? woodpeckerPuzzles[currentPuzzleIdx] : dailyPuzzles[currentPuzzleIdx];
             recordThemeOutcome(failedActivePuz, false);
@@ -4649,7 +4789,7 @@
           const handlePuzzleEnd = (status) => {
             setIsPaused(true);
             setPuzzleState(status);
-            if (status === 'solved') recordDailyActivity(1);
+            if (status === 'solved' && !(gameMode === 'daily' && isPracticeMode)) recordDailyActivity(1);
 
             const activePuz = gameMode === 'woodpecker' ? woodpeckerPuzzles[currentPuzzleIdx] : dailyPuzzles[currentPuzzleIdx];
             if (status === 'solved') {
@@ -4801,7 +4941,7 @@
               const oldVal = newTimes[currentPuzzleIdx];
               if (status === 'solved') {
                   if (isPracticeMode) {
-                      if (oldVal === 'NA_solved' || (typeof oldVal === 'string' && oldVal.includes('_NA'))) {
+                      if (isFailedScore(oldVal) || oldVal === 'NA_solved' || (typeof oldVal === 'string' && oldVal.includes('_NA'))) {
                           newTimes[currentPuzzleIdx] = 'NA_solved';
                       } else if (typeof oldVal === 'number') {
                           newTimes[currentPuzzleIdx] = Math.min(currentPuzzleTime, oldVal);
@@ -4814,7 +4954,23 @@
               } else {
                   if (!isPracticeMode) newTimes[currentPuzzleIdx] = `NA_${currentPuzzleTime}`;
               }
-              if (!isPracticeMode) saveDailyProgress(newTimes);
+
+              if (!isPracticeMode) {
+                  saveDailyProgress(newTimes);
+              } else if (gameMode === 'daily') {
+                  setHistory(prevHistory => {
+                      const hKey = getHistoryKey(selectedDate);
+                      const oldDay = prevHistory[hKey];
+                      if (!oldDay) return prevHistory;
+                      const officialTimes = oldDay.officialTimes || oldDay.times;
+                      const nextHistory = {
+                          ...prevHistory,
+                          [hKey]: { ...oldDay, times: newTimes, officialTimes }
+                      };
+                      localStorage.setItem('chessDaily_history_elo', JSON.stringify(nextHistory));
+                      return nextHistory;
+                  });
+              }
               return newTimes;
             });
 
@@ -4980,23 +5136,79 @@
             setIsAnalysisActive(false);
             if (engineWorker) engineWorker.postMessage('stop');
 
-            if (goToHome) setView('home');
-            else setView('summary');
-
             const hKey = getHistoryKey(selectedDate);
             const oldHistoryDay = history[hKey];
-            
-            // Si forcedTimes est fourni par le timeout, on l'utilise. Sinon on prend le state habituel.
             const mergedTimes = forcedTimes || [...puzzleTimes];
 
             if (!isPracticeMode) {
-                saveDailyProgress(mergedTimes, forcedTimes ? 0 : globalTime); 
+                saveDailyProgress(mergedTimes, forcedTimes ? 0 : globalTime);
             } else {
                 const officialTimes = oldHistoryDay ? (oldHistoryDay.officialTimes || oldHistoryDay.times) : mergedTimes;
-                const newHistory = { ...history, [hKey]: { times: mergedTimes, officialTimes: officialTimes, remainingTime: oldHistoryDay ? oldHistoryDay.remainingTime : 300, timestamp: Date.now(), puzzleDate: selectedDate} };
+                const newHistory = {
+                    ...history,
+                    [hKey]: {
+                        ...(oldHistoryDay || {}),
+                        times: mergedTimes,
+                        officialTimes: officialTimes,
+                        remainingTime: oldHistoryDay ? oldHistoryDay.remainingTime : 300,
+                        timestamp: Date.now(),
+                        puzzleDate: selectedDate
+                    }
+                };
                 setHistory(newHistory);
                 localStorage.setItem('chessDaily_history_elo', JSON.stringify(newHistory));
             }
+
+            if (goToHome) setView('home');
+            else setView('summary');
+          };
+
+          // Encart du bilan Elo gagné/perdu à la fin du Défi 5 minutes
+          // Badge inline (+X / -X Elo) affiché à côté de "Elo Tactique : ..." à la fin du Défi 5 minutes
+          // Badge inline (+X / -X Elo) pour l'écran de fin ET le calendrier du Défi 5 minutes
+          const renderDailyEloSummaryBadge = (dateStr = selectedDate) => {
+            if (view === 'summary' && gameMode !== 'daily') return null;
+            const hDay = history[getHistoryKey(dateStr)];
+            if (!hDay) return null;
+
+            const offTimes = hDay.officialTimes || hDay.times || [];
+            if (!Array.isArray(offTimes) || offTimes.every(t => t === null || t === undefined)) return null;
+
+            let delta = typeof hDay.eloDelta === 'number' ? hDay.eloDelta : null;
+
+            // Rétro-calcul automatique pour les anciens jours joués avant l'ajout de eloDelta
+            if (delta === null) {
+              const divKeyForDate = hDay.division || getDailyDivision(ratedState.elo).key;
+              const daySet = dailySets[`${dateStr}_${divKeyForDate}`] || dailySets[dateStr];
+              let simElo = daySet?.targetElo || ratedState.elo || DEFAULT_START_ELO;
+              const puzzles = daySet?.puzzles || [];
+              let total = 0;
+              offTimes.forEach((t, idx) => {
+                if (t === null || t === undefined) return;
+                const wasSolved = typeof t === 'number';
+                const puzElo = puzzles[idx]?.elo || simElo;
+                const expected = 1 / (1 + Math.pow(10, (puzElo - simElo) / 400));
+                let d = Math.round(20 * ((wasSolved ? 1 : 0) - expected));
+                if (wasSolved && d < 2) d = 2;
+                if (!wasSolved && d > -2) d = -2;
+                const nextElo = Math.max(400, simElo + d);
+                total += (nextElo - simElo);
+                simElo = nextElo;
+              });
+              delta = total;
+            }
+
+            const toneCls = delta > 0
+                ? 'bg-emerald-500/15 text-emerald-400 border-emerald-500/30'
+                : (delta < 0
+                    ? 'bg-rose-500/15 text-rose-400 border-rose-500/30'
+                    : 'bg-slate-800 text-slate-400 border-slate-700');
+
+            return (
+              <span className={`ml-2 inline-flex items-center px-1.5 sm:px-2 py-0.5 rounded-md text-[11px] font-mono font-bold border shrink-0 ${toneCls}`}>
+                {delta > 0 ? `+${delta}` : delta} Elo
+              </span>
+            );
           };
 
           const navigateHistory = (dir) => {
@@ -5461,6 +5673,114 @@
                   setHistoryIndex(targetLen);
                   setMaxHistoryIndex(targetLen);
               }
+          };
+		  
+		  const playBlunderRefutation = (puz) => {
+              if (!puz || !puz.fen || !Array.isArray(puz.moves) || !puz.moves[0]) return;
+              const details = getChessComBlunderDetails(puz);
+              const setupUci = puz.moves[0];
+              const playedUci = puz.playedUci || details?.playedUci;
+              if (!playedUci || playedUci.length < 4) return;
+
+              if (initialMoveTimeout.current) clearTimeout(initialMoveTimeout.current);
+
+              const newGame = new window.Chess(puz.fen);
+              const setupMove = newGame.move({
+                  from: setupUci.substring(0, 2),
+                  to: setupUci.substring(2, 4),
+                  promotion: setupUci.length === 5 ? setupUci[4] : 'q'
+              });
+              if (!setupMove) return;
+
+              const blunderMove = newGame.move({
+                  from: playedUci.substring(0, 2),
+                  to: playedUci.substring(2, 4),
+                  promotion: playedUci.length === 5 ? playedUci[4] : 'q'
+              });
+              if (!blunderMove) return;
+
+              const validLine = [setupUci, playedUci];
+              const rawRefMoves = (puz.refutationPvUci || '').trim().split(/\s+/).filter(Boolean).slice(0, 6);
+              if (rawRefMoves.length > 0) {
+                  const sim = new window.Chess(newGame.fen());
+                  for (const uci of rawRefMoves) {
+                      if (uci.length < 4) break;
+                      const mv = sim.move({
+                          from: uci.substring(0, 2),
+                          to: uci.substring(2, 4),
+                          promotion: uci.length === 5 ? uci[4] : 'q'
+                      });
+                      if (!mv) break;
+                      validLine.push(uci);
+                  }
+              }
+
+              setSelectedSquare(null);
+              setFlipped(false);
+              setCurrentLine(validLine);
+              setGame(newGame);
+              setCurrentFen(newGame.fen());
+              setHistoryIndex(2);
+              setMaxHistoryIndex(validLine.length);
+              setWrongMoveSquare(playedUci.substring(2, 4));
+              triggerSlide(playedUci.substring(0, 2), playedUci.substring(2, 4));
+              setIsAnalysisActive(true);
+
+              if (newGame.in_check()) playSound('check');
+              else if (blunderMove.captured) playSound('capture');
+              else playSound('move');
+          };
+
+          const showBestMoveLine = (puz) => {
+              if (!puz || !puz.fen || !Array.isArray(puz.moves) || puz.moves.length < 2) return;
+              if (initialMoveTimeout.current) clearTimeout(initialMoveTimeout.current);
+
+              const setupUci = puz.moves[0];
+              const bestUci = puz.moves[1];
+              const newGame = new window.Chess(puz.fen);
+              const setupMove = newGame.move({
+                  from: setupUci.substring(0, 2),
+                  to: setupUci.substring(2, 4),
+                  promotion: setupUci.length === 5 ? setupUci[4] : 'q'
+              });
+              if (!setupMove) return;
+
+              const bestMove = newGame.move({
+                  from: bestUci.substring(0, 2),
+                  to: bestUci.substring(2, 4),
+                  promotion: bestUci.length === 5 ? bestUci[4] : 'q'
+              });
+              if (!bestMove) return;
+
+              const validLine = [setupUci, bestUci];
+              const rawBestPv = (puz.sfCanonical?.pvUci || '').trim().split(/\s+/).filter(Boolean);
+              if (rawBestPv.length > 1 && rawBestPv[0] === bestUci) {
+                  const sim = new window.Chess(newGame.fen());
+                  for (const uci of rawBestPv.slice(1, 6)) {
+                      if (uci.length < 4) break;
+                      const mv = sim.move({
+                          from: uci.substring(0, 2),
+                          to: uci.substring(2, 4),
+                          promotion: uci.length === 5 ? uci[4] : 'q'
+                      });
+                      if (!mv) break;
+                      validLine.push(uci);
+                  }
+              }
+
+              setWrongMoveSquare(null);
+              setSelectedSquare(null);
+              setFlipped(false);
+              setCurrentLine(validLine);
+              setGame(newGame);
+              setCurrentFen(newGame.fen());
+              setHistoryIndex(2);
+              setMaxHistoryIndex(validLine.length);
+              triggerSlide(bestUci.substring(0, 2), bestUci.substring(2, 4));
+
+              if (newGame.in_check()) playSound('check');
+              else if (bestMove.captured) playSound('capture');
+              else playSound('move');
           };
 
           // Raccourcis clavier sur ordinateur (Flèches, Espace/Entrée, A pour Stockfish)
@@ -6450,7 +6770,8 @@
               const isCompleted = isStarted && offTimes.every(t => t !== null);
               const currentTimes = historyDay ? historyDay.times : [];
               const isPerfect = isCompleted && currentTimes.every(t => typeof t === 'number' || t === 'NA_solved' || (typeof t === 'string' && t.includes('_NA')));
-              const dayTargetElo = dailySets[selectedDate]?.targetElo || ratedState.elo;
+              const dayDiv = currentDailyDivision;
+              const dayTargetElo = dailySets[`${selectedDate}_${dayDiv.key}`]?.targetElo || dayDiv.center;
 
               const todaySurv = survivalHistory[selectedDate];
               const hasPlayedSurv = todaySurv !== undefined;
@@ -6671,14 +6992,18 @@
                   <div className="min-h-screen w-full bg-slate-950 bg-[radial-gradient(ellipse_at_top,_rgba(245,158,11,0.05),_transparent_55%)] text-slate-100 pb-16">
                       {/* BARRE SUPÉRIEURE ÉPURÉE */}
                       <header data-tour="header" className="sticky top-0 z-30 backdrop-blur-md bg-slate-950/85 border-b border-slate-800/80 safe-top">
-                          <div className="max-w-5xl mx-auto px-4 sm:px-6 h-16 flex items-center justify-between gap-3">
-                              <div className="flex items-center gap-3">
-                                  <div className="w-8 h-8 rounded-lg bg-amber-500/15 border border-amber-500/40 flex items-center justify-center text-amber-400">
-                                      <IconTarget size={17} />
-                                  </div>
-                                  <div className="flex items-baseline gap-1.5">
-                                      <span className="font-extrabold text-base tracking-tight text-slate-100">TAC-TIC</span>
-                                      <span className="font-semibold text-sm text-amber-400">Chess</span>
+                          <div className="max-w-5xl mx-auto px-3 sm:px-6 h-16 flex items-center justify-between gap-2 sm:gap-3">
+                              {/* Gauche : Vraie icône + Titre */}
+                              <div className="flex items-center gap-2.5 shrink-0">
+                                  <img
+                                      src="./icon-192.png"
+                                      onError={(e) => { e.currentTarget.onerror = null; e.currentTarget.src = './icon-512.png'; }}
+                                      alt="Tac-Tic Chess"
+                                      className="w-8 h-8 sm:w-9 sm:h-9 rounded-lg object-cover border border-amber-500/30 shadow-sm shrink-0"
+                                  />
+                                  <div className="flex flex-col sm:flex-row sm:items-baseline leading-tight sm:gap-1.5">
+                                      <span className="font-extrabold text-sm sm:text-base tracking-tight text-slate-100">TAC-TIC</span>
+                                      <span className="font-semibold text-[11px] sm:text-sm text-amber-400">Chess</span>
                                   </div>
                               </div>
 
@@ -6693,7 +7018,7 @@
                                       <button
                                           key={id}
                                           onClick={() => setHomeTab(id)}
-                                          className={`px-3.5 py-1.5 rounded-lg text-xs font-semibold transition flex items-center gap-1.5 ${
+                                          className={`px-2.5 lg:px-3.5 py-1.5 rounded-lg text-xs font-semibold transition flex items-center gap-1.5 ${
                                               homeTab === id ? 'bg-amber-500 text-slate-950 shadow-sm' : 'text-slate-400 hover:text-slate-200'
                                           }`}
                                       >
@@ -6702,21 +7027,39 @@
                                   ))}
                               </nav>
 
-                              <div className="flex items-center gap-2">
+                              {/* Centre : Elo actuel */}
+                              <button
+                                  type="button"
+                                  onClick={() => setHomeTab('stats')}
+                                  title="Voir mes statistiques Elo"
+                                  className="px-2.5 sm:px-3 py-1.5 rounded-lg bg-slate-950/70 border border-slate-800 hover:border-slate-700 transition flex items-center gap-1.5 shrink-0"
+                              >
+                                  <span className="text-[11px] font-medium text-slate-400">Elo</span>
+                                  <span className="text-xs sm:text-sm font-mono font-bold text-amber-400">{ratedState.elo}</span>
+                                  {ratedState.lastDelta !== null && (
+                                      <span className={`text-[10px] sm:text-[11px] font-mono font-semibold ${ratedState.lastDelta >= 0 ? 'text-emerald-400' : 'text-rose-400'}`}>
+                                          {ratedState.lastDelta >= 0 ? `+${ratedState.lastDelta}` : ratedState.lastDelta}
+                                      </span>
+                                  )}
+                              </button>
+
+                              {/* Droite : Objectif Elo + Paramètres */}
+                              <div className="flex items-center gap-1.5 sm:gap-2 shrink-0">
                                   <button
-                                      onClick={() => setHomeTab('stats')}
-                                      className="px-3 py-1.5 rounded-lg bg-slate-950/70 border border-slate-800 hover:border-slate-700 transition flex items-center gap-2"
+                                      type="button"
+                                      onClick={() => setHomeTab('profile')}
+                                      title="Modifier mon objectif Elo"
+                                      className="px-2.5 sm:px-3 py-1.5 rounded-lg bg-slate-950/70 border border-slate-800 hover:border-slate-700 transition flex items-center gap-1.5"
                                   >
-                                      <span className="text-[11px] font-medium text-slate-400">Elo</span>
-                                      <span className="text-sm font-mono font-bold text-amber-400">{ratedState.elo}</span>
-                                      {ratedState.lastDelta !== null && (
-                                          <span className={`text-[11px] font-mono font-semibold ${ratedState.lastDelta >= 0 ? 'text-emerald-400' : 'text-rose-400'}`}>
-                                              {ratedState.lastDelta >= 0 ? `+${ratedState.lastDelta}` : ratedState.lastDelta}
-                                          </span>
-                                      )}
+                                      <span className="text-[11px] font-medium text-slate-400">
+                                          <span className="hidden sm:inline">Objectif</span>
+                                          <span className="sm:hidden">Obj.</span>
+                                      </span>
+                                      <span className="text-xs sm:text-sm font-mono font-bold text-emerald-400">{targetElo}</span>
                                   </button>
 
                                   <button
+                                      type="button"
                                       onClick={() => setShowSettings(true)}
                                       title="Préférences & Apparence"
                                       className="p-2 rounded-lg bg-slate-950/70 border border-slate-800 hover:border-slate-700 text-slate-400 hover:text-slate-100 transition"
@@ -6878,7 +7221,7 @@
                                                   <div className="py-3.5 flex items-start justify-between gap-4">
                                                       <div>
                                                           <div className="text-xs font-semibold text-slate-200">1. Échauffement visuel</div>
-                                                          <div className="text-xs text-slate-400 mt-0.5">Reconnaissance rapide autour de {Math.max(600, ratedState.elo - 220)} Elo · Hors classement</div>
+                                                          <div className="text-xs text-slate-400 mt-0.5">Reconnaissance rapide (1-2 coups) autour de {Math.max(450, ratedState.elo - 450)} Elo · Hors classement</div>
                                                       </div>
                                                       <span className="text-xs font-mono text-slate-400 shrink-0">3 min</span>
                                                   </div>
@@ -6926,7 +7269,7 @@
                                                       Défi 5 minutes <span className="text-slate-500 font-normal mx-1">|</span> <span className="text-amber-400">Classé</span>
                                                   </h2>
                                               </div>
-                                              <span className="text-xs font-mono text-slate-400 shrink-0">~{dayTargetElo} Elo</span>
+                                              <span className="text-xs font-mono text-slate-400 shrink-0">{dayDiv.label} ({dayDiv.range})</span>
                                           </div>
 
                                           <div className="bg-slate-950/70 p-3.5 rounded-xl border border-slate-800 space-y-3">
@@ -7000,8 +7343,9 @@
                                           ) : isStarted ? (
                                               <div className="bg-slate-950/70 p-3.5 rounded-xl border border-slate-800 space-y-3">
                                                   <div className="flex justify-between items-center">
-                                                      <span className="text-xs font-semibold text-slate-300">
+                                                      <span className="text-xs font-semibold text-slate-300 flex items-center">
                                                           {isPerfect ? "5/5 résolus" : (isCompleted ? "Session terminée" : "Session en pause")}
+                                                          {isCompleted && renderDailyEloSummaryBadge(selectedDate)}
                                                       </span>
                                                       <span className="text-xs font-mono text-slate-400">{selectedDate}</span>
                                                   </div>
@@ -7192,6 +7536,19 @@
                                                   }
 
                                                   if (key === 'daily') {
+                                                      const hasDailyErrors = isCompleted && currentTimes.some(t => isFailedScore(t));
+                                                      if (hasDailyErrors) {
+                                                          return (
+                                                              <button
+                                                                  type="button"
+                                                                  disabled={isLoadingDB}
+                                                                  onClick={(e) => selectAndRun(e, () => startPlayingPhase(true))}
+                                                                  className="px-2.5 py-1 rounded-lg bg-rose-500/15 hover:bg-rose-500/25 active:scale-95 disabled:opacity-50 text-rose-400 border border-rose-500/40 font-bold text-[11px] transition inline-flex items-center gap-1 shrink-0"
+                                                              >
+                                                                  <IconRefresh size={11} /> Corriger
+                                                              </button>
+                                                          );
+                                                      }
                                                       if (isCompleted) return renderDoneBtn();
                                                       if (isStarted) {
                                                           return (
@@ -7201,7 +7558,7 @@
                                                                   onClick={(e) => selectAndRun(e, () => startPlayingPhase(false))}
                                                                   className={btnInProgressCls}
                                                               >
-                                                                  <IconPlay size={11} /> Reprendre
+                                                                  <IconPlay size={11} /> En cours
                                                               </button>
                                                           );
                                                       }
@@ -7604,7 +7961,7 @@
                                                   <div className="py-3.5 flex items-start justify-between gap-4">
                                                       <div>
                                                           <div className="text-xs font-semibold text-slate-200">1. Échauffement visuel</div>
-                                                          <div className="text-xs text-slate-400 mt-0.5">Reconnaissance rapide autour de {Math.max(600, ratedState.elo - 220)} Elo · Hors classement</div>
+                                                          <div className="text-xs text-slate-400 mt-0.5">Reconnaissance rapide (1-2 coups) autour de {Math.max(450, ratedState.elo - 450)} Elo · Hors classement</div>
                                                       </div>
                                                       <span className="text-xs font-mono text-slate-400 shrink-0">3 min</span>
                                                   </div>
@@ -7726,7 +8083,7 @@
                                                           Défi 5 minutes <span className="text-slate-500 font-normal mx-1">|</span> <span className="text-amber-400">Classé</span>
                                                       </h2>
                                                   </div>
-                                                  <span className="text-xs font-mono text-slate-400 shrink-0">~{dayTargetElo} Elo</span>
+                                                  <span className="text-xs font-mono text-slate-400 shrink-0">{dayDiv.label} ({dayDiv.range})</span>
                                               </div>
 
                                               <div className="bg-slate-950/70 p-4 rounded-xl border border-slate-800 space-y-4">
@@ -7800,9 +8157,10 @@
                                               ) : isStarted ? (
                                                   <div className="bg-slate-950/70 p-4 rounded-xl border border-slate-800 space-y-4">
                                                       <div className="flex justify-between items-center">
-                                                          <span className="text-xs font-semibold text-slate-300">
-                                                              {isPerfect ? "5/5 résolus" : (isCompleted ? "Session terminée" : "Session en pause")}
-                                                          </span>
+                                                          <span className="text-xs font-semibold text-slate-300 flex items-center">
+                                                          {isPerfect ? "5/5 résolus" : (isCompleted ? "Session terminée" : "Session en pause")}
+                                                          {isCompleted && renderDailyEloSummaryBadge(selectedDate)}
+                                                      </span>
                                                           <span className="text-xs font-mono text-slate-400">{selectedDate}</span>
                                                       </div>
                                                       <div className="grid grid-cols-5 gap-2">
@@ -8129,7 +8487,7 @@
                               const avgKoSec = globalStats.koTimeCount > 0 ? Math.round(globalStats.koTimeSum / globalStats.koTimeCount) : null;
 
                               let paceHint = "Jouez quelques problèmes pour analyser votre rythme OK vs KO.";
-                              if (globalStats.okTimeCount >= 3 && globalStats.koTimeCount >= 3 && avgOkSec !== null && avgKoSec !== null) {
+                              if (globalStats.okTimeCount >= 4 && globalStats.koTimeCount >= 4 && avgOkSec !== null && avgKoSec !== null) {
                                   if (avgKoSec < avgOkSec * 0.75) {
                                       paceHint = "Vous jouez nettement plus vite sur vos erreurs : prenez quelques secondes de vérification en plus.";
                                   } else if (avgKoSec > avgOkSec * 1.4) {
@@ -8140,9 +8498,9 @@
                               }
 
                               const diffBuckets = [
-                                  { key: 'comfort', label: 'Confort', sub: '< Elo - 150', data: globalStats.diff?.comfort || { ok: 0, total: 0 } },
-                                  { key: 'level', label: 'À niveau', sub: '± 150 pts', data: globalStats.diff?.level || { ok: 0, total: 0 } },
-                                  { key: 'challenge', label: 'Défi', sub: '> Elo + 150', data: globalStats.diff?.challenge || { ok: 0, total: 0 } }
+                                  { key: 'comfort', label: 'Confort', sub: '< Elo - 150', greenMin: 85, amberMin: 65, data: globalStats.diff?.comfort || { ok: 0, total: 0 } },
+                                  { key: 'level', label: 'À niveau', sub: '± 150 pts', greenMin: 65, amberMin: 45, data: globalStats.diff?.level || { ok: 0, total: 0 } },
+                                  { key: 'challenge', label: 'Défi', sub: '> Elo + 150', greenMin: 40, amberMin: 25, data: globalStats.diff?.challenge || { ok: 0, total: 0 } }
                               ];
 
                               const ccTotal = chessComPuzzles.length;
@@ -8431,11 +8789,27 @@
                                           const topWeak = weakCandidates[0];
                                           const topWeakPct = topWeak ? Math.round((topWeak[1].solved / topWeak[1].total) * 100) : 100;
 
+                                          const launchRoutineOrDeepCalc = () => {
+                                              if (hasActiveRoutine) {
+                                                  setGameMode('routine');
+                                                  resumeGuidedRoutine();
+                                              } else if (!doneToday) {
+                                                  setGameMode('routine');
+                                                  startGuidedRoutine();
+                                              } else {
+                                                  setSelectedThemeKey('palier2000');
+                                                  setGameMode('themes');
+                                                  startThemeSession('palier2000');
+                                              }
+                                          };
+
                                           let coachBadge = "Analyse du profil";
                                           let coachTitle = "Calibrage en cours";
                                           let coachText = `Complétez encore quelques exercices pour débloquer un diagnostic sur mesure vers votre objectif ${targetElo} Elo.`;
-                                          let coachBtnLabel = "Lancer la Routine du jour";
-                                          let coachAction = () => { setGameMode('routine'); startGuidedRoutine(); };
+                                          let coachBtnLabel = hasActiveRoutine
+                                              ? "Reprendre la séance du jour"
+                                              : (!doneToday ? "Lancer la séance du jour" : `S'entraîner (Palier ${targetElo})`);
+                                          let coachAction = launchRoutineOrDeepCalc;
 
                                           if (unmasteredCC >= 3) {
                                               coachBadge = "Priorité n°1 · Vos parties";
@@ -8447,14 +8821,16 @@
                                               coachBadge = "Gestion du temps";
                                               coachTitle = "Attention aux coups impulsifs";
                                               coachText = `Vous jouez vos erreurs en ${formatTime(avgKoSec)} en moyenne contre ${formatTime(avgOkSec)} sur vos réussites. Vérifiez toujours la réponse forcée adverse avant de valider.`;
-                                              coachBtnLabel = "Travailler le calcul profond";
-                                              coachAction = () => { setGameMode('routine'); startGuidedRoutine(); };
-                                          } else if (comfortData.total >= 5 && comfortPct < 80) {
+                                              coachBtnLabel = hasActiveRoutine
+                                                  ? "Reprendre le calcul profond"
+                                                  : (!doneToday ? "Travailler le calcul profond" : "Série calcul sans chrono");
+                                              coachAction = launchRoutineOrDeepCalc;
+                                          } else if (comfortData.total >= 5 && comfortPct < 85) {
                                               coachBadge = "Régularité tactique";
                                               coachTitle = `Sécuriser les problèmes simples (${comfortPct}%)`;
                                               coachText = "Vous laissez échapper des tactiques nettement sous votre Elo (< Elo - 150). Viser 85%+ sur cette tranche stabilisera immédiatement votre classement.";
-                                              coachBtnLabel = "Consolider mes points faibles";
-                                              coachAction = () => { setSelectedThemeKey('weak'); setGameMode('themes'); startThemeSession('weak'); };
+                                              coachBtnLabel = "Série Confort (< Elo - 150)";
+                                              coachAction = () => { setSelectedThemeKey('weak'); setGameMode('themes'); startThemeSession('weak', 'comfort'); };
                                           } else if (topWeak && topWeakPct < 60) {
                                               const wKey = topWeak[0];
                                               const wLabel = THEME_LABELS[wKey].label;
@@ -8466,9 +8842,9 @@
                                           } else if (challengeData.total >= 5 && challengePct < 40) {
                                               coachBadge = `Cap ${targetElo} Elo`;
                                               coachTitle = `Franchir le plafond Défi (${challengePct}%)`;
-                                              coachText = `Vos bases sont solides, mais les positions à +150 Elo résistent encore. Entraînez-vous sans chrono sur le Pack Palier ${targetElo}.`;
-                                              coachBtnLabel = `Lancer le Pack Palier ${targetElo}`;
-                                              coachAction = () => { setSelectedThemeKey('palier2000'); setGameMode('themes'); startThemeSession('palier2000'); };
+                                              coachText = `Vos bases sont solides, mais les positions à +150 Elo résistent encore. Entraînez-vous sans chrono sur des positions supérieures à votre niveau.`;
+                                              coachBtnLabel = "Série Défi (> Elo + 150)";
+                                              coachAction = () => { setSelectedThemeKey('palier2000'); setGameMode('themes'); startThemeSession('palier2000', 'challenge'); };
                                           } else if (gTotal >= 10) {
                                               coachBadge = "Dynamique positive";
                                               coachTitle = `En route vers ${targetElo} Elo`;
@@ -8729,19 +9105,27 @@
                                                                   <div className="space-y-2.5">
                                                                       {diffBuckets.map(b => {
                                                                           const pct = b.data.total > 0 ? Math.round((b.data.ok / b.data.total) * 100) : 0;
+                                                                          const barColor = pct >= b.greenMin
+                                                                              ? 'bg-emerald-500'
+                                                                              : (pct >= b.amberMin ? 'bg-amber-500' : 'bg-rose-500');
+                                                                          const textColor = b.data.total === 0
+                                                                              ? 'text-slate-500'
+                                                                              : (pct >= b.greenMin
+                                                                                  ? 'text-emerald-400'
+                                                                                  : (pct >= b.amberMin ? 'text-amber-400' : 'text-rose-400'));
                                                                           return (
                                                                               <div key={b.key} className="space-y-1">
                                                                                   <div className="flex justify-between items-center text-xs">
                                                                                       <span className="text-slate-200 font-medium">
                                                                                           {b.label} <span className="text-[10px] font-mono text-slate-400 ml-1">({b.sub})</span>
                                                                                       </span>
-                                                                                      <span className="font-mono text-slate-300">
+                                                                                      <span className={`font-mono font-semibold ${textColor}`}>
                                                                                           {b.data.total > 0 ? `${pct}% (${b.data.ok}/${b.data.total})` : '--'}
                                                                                       </span>
                                                                                   </div>
                                                                                   <div className="w-full h-1.5 bg-slate-900 rounded-full overflow-hidden">
                                                                                       <div
-                                                                                          className={`h-full rounded-full transition-all ${pct >= 75 ? 'bg-emerald-500' : (pct >= 45 ? 'bg-amber-500' : 'bg-rose-500')}`}
+                                                                                          className={`h-full rounded-full transition-all ${barColor}`}
                                                                                           style={{ width: b.data.total > 0 ? `${Math.max(4, pct)}%` : '0%' }}
                                                                                       />
                                                                                   </div>
@@ -9317,6 +9701,9 @@
               const offTimes = historyDay ? (historyDay.officialTimes || historyDay.times) : [];
               const hasCompletedDaily = offTimes.length === 5 && offTimes.every(t => t !== null);
 
+              const activeLbDivKey = selectedLbDivision || currentDailyDivision.key;
+              const activeLbDiv = DAILY_DIVISIONS.find(d => d.key === activeLbDivKey) || currentDailyDivision;
+
               return (
                   <div className="min-h-screen w-full bg-slate-950 text-slate-100 pb-16 animate-view-fade">
                       <div className="max-w-xl mx-auto px-4 sm:px-6 pt-5 space-y-5">
@@ -9324,18 +9711,47 @@
                           <div className="flex items-center justify-between gap-3">
                               <button
                                   type="button"
-                                  onClick={() => setView('home')}
+                                  onClick={() => { setSelectedLbDivision(null); setView('home'); }}
                                   className="flex items-center gap-1.5 px-3 py-2 bg-slate-900 hover:bg-slate-800 border border-slate-800 rounded-xl text-xs font-semibold text-slate-200 transition"
                               >
                                   <IconArrowLeft size={16} /> Retour
                               </button>
                               <div className="text-center">
-                                  <span className="text-[10px] font-semibold uppercase tracking-wider text-amber-400 block">Défi 5 minutes</span>
+                                  <span className="text-[10px] font-semibold uppercase tracking-wider text-amber-400 block">
+                                      Défi 5 minutes · {activeLbDiv.label} ({activeLbDiv.range})
+                                  </span>
                                   <h2 className="text-lg font-bold text-slate-100">Classement du {selectedDate}</h2>
                               </div>
                               <div className="w-16 flex justify-end">
                                   <IconTrophy size={20} className="text-amber-400" />
                               </div>
+                          </div>
+
+                          {/* Sélecteur des 5 divisions */}
+                          <div className="flex gap-1.5 overflow-x-auto no-scrollbar pb-0.5">
+                              {DAILY_DIVISIONS.map(div => {
+                                  const isSelected = div.key === activeLbDivKey;
+                                  const isMine = div.key === currentDailyDivision.key;
+                                  return (
+                                      <button
+                                          key={div.key}
+                                          type="button"
+                                          onClick={() => setSelectedLbDivision(div.key)}
+                                          className={`flex-1 min-w-[92px] py-2 px-2 rounded-xl border text-center transition shrink-0 ${
+                                              isSelected
+                                                  ? 'bg-amber-500 text-slate-950 border-amber-500 font-bold shadow-sm'
+                                                  : 'bg-slate-900/80 text-slate-300 border-slate-800 hover:border-slate-700 font-semibold'
+                                          }`}
+                                      >
+                                          <span className="text-xs block leading-tight">
+                                              {div.label}{isMine ? ' •' : ''}
+                                          </span>
+                                          <span className={`text-[10px] font-mono block mt-0.5 ${isSelected ? 'text-slate-900/80' : 'text-slate-400'}`}>
+                                              {div.range}
+                                          </span>
+                                      </button>
+                                  );
+                              })}
                           </div>
 
                           {/* Liste des scores Firebase */}
@@ -9345,15 +9761,21 @@
                               </div>
                           ) : leaderboard.length === 0 ? (
                               <div className="text-center p-8 bg-slate-900/80 rounded-2xl border border-slate-800 space-y-2">
-                                  <p className="text-sm font-semibold text-slate-200">Aucun score enregistré pour cette date.</p>
-                                  <p className="text-xs text-slate-400">Lancez les 5 problèmes du jour pour ouvrir le classement !</p>
+                                  <p className="text-sm font-semibold text-slate-200">
+                                      Aucun score en division {activeLbDiv.label} ({activeLbDiv.range}) pour cette date.
+                                  </p>
+                                  <p className="text-xs text-slate-400">
+                                      {activeLbDivKey === currentDailyDivision.key
+                                          ? "Lancez les 5 problèmes du jour pour ouvrir le classement de votre division !"
+                                          : "Sélectionnez votre division pour enregistrer votre score."}
+                                  </p>
                               </div>
                           ) : (
                               <div className="space-y-3">
                                   {leaderboard.map((score, index) => {
                                       const stats = getScoreStats(score.times || []);
                                       const isCurrentPlayer = score.userId === fbUser?.uid;
-                                      const showScore = hasCompletedDaily || isCurrentPlayer;
+                                      const showScore = hasCompletedDaily || isCurrentPlayer || activeLbDivKey !== currentDailyDivision.key;
 
                                       return (
                                           <div
@@ -9617,7 +10039,7 @@
                           <div>
                               <span className="text-[11px] font-semibold uppercase tracking-wider text-amber-400">Défi 5 minutes</span>
                               <h2 className="text-2xl font-bold text-slate-100 mt-0.5">Session terminée</h2>
-                              <p className="text-xs text-slate-400 mt-1">Elo Tactique : <span className="font-mono font-semibold text-amber-400">{ratedState.elo}</span></p>
+                              <p className="text-xs text-slate-400 mt-1 flex items-center">Elo Tactique : <span className="font-mono font-semibold text-amber-400 ml-1">{ratedState.elo}</span>{renderDailyEloSummaryBadge(selectedDate)}</p>
                           </div>
                           <div className="space-y-2">
                               {displayTimes.map((t, i) => (
@@ -10055,12 +10477,38 @@
                                   )}
                               </div>
 
-                              {/* Ligne 3 : Suite (masquée dès que Stockfish est activé) */}
+                              {/* Ligne 3 : Suite du meilleur coup (masquée dès que Stockfish est activé) */}
                               {!isAnalysisActive && ccFollowLine && (
                                   <div className="font-mono text-[11px] text-slate-300 leading-snug break-words px-0.5">
                                       <span className="text-amber-400 font-semibold mr-1">Suite :</span>
                                       {ccFollowLine}
                                   </div>
+                              )}
+
+                              {/* Ligne 4 : Réfutation factuelle de votre coup joué (Stockfish) */}
+                              {!isAnalysisActive && completedRef.refutationPvStr && (
+                                  <div className="font-mono text-[11px] text-slate-300 leading-snug break-words px-0.5">
+                                      <span className="text-rose-400 font-semibold mr-1">
+                                          Punition{ccPlayedSan ? ` (${ccPlayedSan})` : ''} :
+                                      </span>
+                                      {completedRef.refutationPvStr}
+                                      {completedRef.refutationEval && (
+                                          <span className="ml-1.5 text-[10px] text-rose-400/90">
+                                              ({completedRef.refutationEval})
+                                          </span>
+                                      )}
+                                  </div>
+                              )}
+
+                              {!isAnalysisActive && (completedRef.playedUci || ccBlunderInfo?.playedUci) && (
+                                  <button
+                                      type="button"
+                                      onClick={() => playBlunderRefutation(completedRef)}
+                                      className="w-full mt-1 py-1.5 px-2.5 rounded-lg bg-rose-500/10 hover:bg-rose-500/20 border border-rose-500/30 text-rose-400 font-semibold text-[11px] transition flex items-center justify-center gap-1.5"
+                                  >
+                                      <IconSearch size={13} />
+                                      <span>Voir la punition de {ccPlayedSan || 'mon coup'} sur l'échiquier</span>
+                                  </button>
                               )}
                           </div>
                       );
@@ -10575,43 +11023,78 @@
                                           <span className="hidden lg:inline-block text-[10px] font-mono px-1.5 py-0.5 rounded bg-slate-950 border border-slate-800 text-slate-500">A</span>
                                       </button>
                                   ) : (
-                                      <div className="flex items-start justify-between gap-2 px-1 animate-view-fade">
-                                          <div className="min-w-0 flex-1 space-y-0.5">
-                                              <div className="flex items-center flex-wrap gap-1.5">
-                                                  {(() => {
-                                                      const evalStr = (analysis.eval || '').trim();
-                                                      const isPos = evalStr.startsWith('+');
-                                                      const isNeg = evalStr.startsWith('-');
-                                                      const evalCls = isPos
-                                                          ? 'bg-[#ffffff] text-[#0f172a] border-[#94a3b8] shadow-sm'
-                                                          : (isNeg
-                                                              ? 'bg-[#0f172a] text-[#ffffff] border-[#475569] shadow-sm'
-                                                              : 'bg-slate-950 text-slate-300 border-slate-700');
-                                                      return (
-                                                          <span className={`font-mono font-bold text-xs px-2 py-0.5 rounded border ${evalCls}`}>
-                                                              {evalStr || '...'}
+                                      <div className="space-y-2 animate-view-fade">
+                                          <div className="flex items-start justify-between gap-2 px-1">
+                                              <div className="min-w-0 flex-1 space-y-0.5">
+                                                  <div className="flex items-center flex-wrap gap-1.5">
+                                                      {(() => {
+                                                          const evalStr = (analysis.eval || '').trim();
+                                                          const isPos = evalStr.startsWith('+');
+                                                          const isNeg = evalStr.startsWith('-');
+                                                          const evalCls = isPos
+                                                              ? 'bg-[#ffffff] text-[#0f172a] border-[#94a3b8] shadow-sm'
+                                                              : (isNeg
+                                                                  ? 'bg-[#0f172a] text-[#ffffff] border-[#475569] shadow-sm'
+                                                                  : 'bg-slate-950 text-slate-300 border-slate-700');
+                                                          return (
+                                                              <span className={`font-mono font-bold text-xs px-2 py-0.5 rounded border ${evalCls}`}>
+                                                                  {evalStr || '...'}
+                                                              </span>
+                                                          );
+                                                      })()}
+                                                      {analysis.bestSan && (
+                                                          <span className="font-mono font-bold text-xs px-2 py-0.5 rounded bg-emerald-500/15 border border-emerald-500/35 text-emerald-400">
+                                                              Meilleur : {analysis.bestSan}
                                                           </span>
-                                                      );
-                                                  })()}
-                                                  {analysis.bestSan && (
-                                                      <span className="font-mono font-bold text-xs px-2 py-0.5 rounded bg-emerald-500/15 border border-emerald-500/35 text-emerald-400">
-                                                          Meilleur : {analysis.bestSan}
-                                                      </span>
-                                                  )}
-												  {hideSolutionForStockfish && ratedState.lastDelta !== null && shouldUpdateElo() && (
-                                                      <span className="font-mono font-bold text-xs px-1.5 py-0.5 rounded bg-slate-950/80 border border-rose-500/35 text-rose-400">
-                                                          {ratedState.lastDelta >= 0 ? `+${ratedState.lastDelta}` : ratedState.lastDelta} Elo
-                                                      </span>
-                                                  )}
+                                                      )}
+                                                      {hideSolutionForStockfish && ratedState.lastDelta !== null && shouldUpdateElo() && (
+                                                          <span className="font-mono font-bold text-xs px-1.5 py-0.5 rounded bg-slate-950/80 border border-rose-500/35 text-rose-400">
+                                                              {ratedState.lastDelta >= 0 ? `+${ratedState.lastDelta}` : ratedState.lastDelta} Elo
+                                                          </span>
+                                                      )}
+                                                  </div>
+                                                  <div className="font-mono text-xs text-slate-300 leading-relaxed break-words">
+                                                      {analysis.pv || 'Calcul de la variante...'}
+                                                  </div>
+                                                  {engineName && <div className="text-[10px] font-mono text-slate-600">{engineName}</div>}
                                               </div>
-                                              <div className="font-mono text-xs text-slate-300 leading-relaxed break-words">
-                                                  {analysis.pv || 'Calcul de la variante...'}
-                                              </div>
-                                              {engineName && <div className="text-[10px] font-mono text-slate-600">{engineName}</div>}
+                                              <button onClick={toggleStockfishAnalysis} className="p-1 text-slate-500 hover:text-slate-200 rounded-lg hover:bg-slate-800 shrink-0">
+                                                  <IconX size={15} />
+                                              </button>
                                           </div>
-                                          <button onClick={toggleStockfishAnalysis} className="p-1 text-slate-500 hover:text-slate-200 rounded-lg hover:bg-slate-800 shrink-0">
-                                              <IconX size={15} />
-                                          </button>
+
+                                          {puzzleState !== 'playing' && completedRef?.id?.startsWith('cc_') && (completedRef.playedUci || ccBlunderInfo?.playedUci) && (() => {
+                                              const playedUciRef = completedRef.playedUci || ccBlunderInfo?.playedUci;
+                                              const playedSanLbl = completedRef.playedSan || ccBlunderInfo?.playedSan || 'mon coup';
+                                              const bestSanLbl = solutionMovesText || '';
+                                              const viewingRefut = currentLine[1] === playedUciRef;
+                                              return (
+                                                  <div className="grid grid-cols-2 gap-1.5 pt-1 border-t border-slate-800/80">
+                                                      <button
+                                                          type="button"
+                                                          onClick={() => playBlunderRefutation(completedRef)}
+                                                          className={`py-1.5 px-2 rounded-lg text-[11px] font-semibold border transition truncate ${
+                                                              viewingRefut
+                                                                  ? 'bg-rose-500/20 border-rose-500/50 text-rose-300'
+                                                                  : 'bg-slate-950/70 hover:bg-slate-800 border-slate-800 text-slate-400 hover:text-rose-300'
+                                                          }`}
+                                                      >
+                                                          Punition ({playedSanLbl})
+                                                      </button>
+                                                      <button
+                                                          type="button"
+                                                          onClick={() => showBestMoveLine(completedRef)}
+                                                          className={`py-1.5 px-2 rounded-lg text-[11px] font-semibold border transition truncate ${
+                                                              !viewingRefut
+                                                                  ? 'bg-emerald-500/20 border-emerald-500/50 text-emerald-300'
+                                                                  : 'bg-slate-950/70 hover:bg-slate-800 border-slate-800 text-slate-400 hover:text-emerald-300'
+                                                          }`}
+                                                      >
+                                                          Meilleur{bestSanLbl ? ` (${bestSanLbl})` : ''}
+                                                      </button>
+                                                  </div>
+                                              );
+                                          })()}
                                       </div>
                                   )}
                               </div>
