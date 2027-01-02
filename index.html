@@ -5533,10 +5533,8 @@
                   WebkitBackdropFilter: 'blur(3.5px)'
               };
 
-              // Étape 1 (0) : inchangée · Étape 2 (1) : tout en haut · Étapes 3, 4 et 5 (2, 3, 4) : tout en bas
-              const forcedFlexAlign = tourStep === 1
-                  ? 'items-start'
-                  : (tourStep >= 2 ? 'items-end' : null);
+              // Étape 1 (0) : inchangée · Étapes 2, 3, 4 et 5 (1 à 4) : ancrées en bas
+              const forcedFlexAlign = tourStep >= 1 ? 'items-end' : null;
 
               const estCardH = 220;
               const desktopHasVerticalRoom = !forcedFlexAlign && !isMobile && hasTarget && (
@@ -5659,7 +5657,9 @@
                               className={`fixed inset-0 z-[275] flex ${flexAlignClass} justify-center p-3 sm:p-4 pointer-events-none`}
                               style={{
                                   paddingTop: 'max(0.75rem, env(safe-area-inset-top, 0px))',
-                                  paddingBottom: 'max(0.75rem, env(safe-area-inset-bottom, 0px))'
+                                  paddingBottom: tourStep === 3
+                                      ? 'calc(4.5rem + env(safe-area-inset-bottom, 0px))'
+                                      : 'max(0.75rem, env(safe-area-inset-bottom, 0px))'
                               }}
                           >
                               <div
