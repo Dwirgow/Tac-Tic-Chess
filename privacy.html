@@ -1,0 +1,141 @@
+<!DOCTYPE html>
+<html lang="fr">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Politique de confidentialité — Tac-Tic Chess</title>
+  <style>
+    :root {
+      color-scheme: light;
+    }
+    body {
+      margin: 0;
+      padding: 24px 16px 48px;
+      background: #e4ebf3;
+      color: #0f172a;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      line-height: 1.65;
+    }
+    .card {
+      max-width: 760px;
+      margin: 0 auto;
+      background: #ffffff;
+      border: 1px solid #cbd5e1;
+      border-radius: 16px;
+      padding: 28px 24px;
+      box-shadow: 0 4px 14px rgba(15, 23, 42, 0.06);
+    }
+    h1 {
+      margin: 0 0 6px;
+      font-size: 1.6rem;
+      color: #0f172a;
+    }
+    .updated {
+      font-size: 0.85rem;
+      color: #64748b;
+      margin-bottom: 24px;
+    }
+    h2 {
+      margin: 24px 0 8px;
+      font-size: 1.1rem;
+      color: #b45309;
+    }
+    p, li {
+      font-size: 0.95rem;
+      color: #1e293b;
+    }
+    ul {
+      padding-left: 20px;
+    }
+    .note {
+      background: #f8fafc;
+      border: 1px solid #cbd5e1;
+      border-radius: 10px;
+      padding: 12px 14px;
+      font-size: 0.9rem;
+    }
+    a {
+      color: #b45309;
+      font-weight: 600;
+      text-decoration: none;
+    }
+    a:hover {
+      text-decoration: underline;
+    }
+    .back {
+      display: inline-block;
+      margin-top: 24px;
+      padding: 10px 16px;
+      background: #f59e0b;
+      color: #0f172a;
+      border-radius: 10px;
+      font-weight: 700;
+      font-size: 0.9rem;
+    }
+  </style>
+</head>
+<body>
+  <main class="card">
+    <h1>Politique de confidentialité — Tac-Tic Chess</h1>
+    <div class="updated">Dernière mise à jour : janvier 2027</div>
+
+    <p>
+      <strong>Tac-Tic Chess</strong> est une application d'entraînement tactique aux échecs respectueuse de votre vie privée.
+      Cette page explique de manière transparente quelles données sont traitées, où elles sont stockées et comment exercer vos droits.
+    </p>
+
+    <h2>1. Données stockées localement sur votre appareil</h2>
+    <p>
+      La quasi-totalité de vos données reste exclusivement sur votre appareil (via <code>localStorage</code> et <code>IndexedDB</code>) :
+    </p>
+    <ul>
+      <li>Votre progression, votre Elo tactique estimé, votre historique de problèmes et vos statistiques par thème.</li>
+      <li>Vos préférences d'interface (thème clair/sombre, plateau, pièces, audio, vibrations).</li>
+      <li>Le cache hors-ligne des problèmes tactiques pour un démarrage rapide sans connexion.</li>
+    </ul>
+
+    <h2>2. Classement en ligne (Google Firebase)</h2>
+    <p>
+      Pour faire fonctionner le classement quotidien du <em>Défi 5 minutes</em>, du <em>Puzzle Rush</em> et du <em>Mode Survie</em>,
+      l'application utilise <strong>Firebase Authentication (connexion anonyme)</strong> et <strong>Cloud Firestore</strong> (services fournis par Google LLC).
+    </p>
+    <ul>
+      <li>Un identifiant technique anonyme (<code>UID</code>) est généré automatiquement sans adresse e-mail ni mot de passe.</li>
+      <li>Lorsque vous terminez une session classée, seuls votre pseudonyme choisi, votre division/Elo tactique, la date et vos temps de résolution sont enregistrés pour afficher le classement.</li>
+    </ul>
+
+    <h2>3. Import optionnel de parties publiques (API Chess.com)</h2>
+    <p>
+      Si vous choisissez volontairement d'indiquer un nom d'utilisateur Chess.com dans l'onglet Profil, l'application interroge uniquement
+      l'<strong>API publique en lecture seule</strong> de Chess.com afin de récupérer vos classements publics et vos dernières parties publiques,
+      qui sont analysées localement sur votre appareil par le moteur Stockfish. Aucun mot de passe ni accès privé n'est demandé.
+      Tac-Tic Chess est une application indépendante, non affiliée à Chess.com.
+    </p>
+
+    <h2>4. Publicité, revente et suivi</h2>
+    <p>
+      Tac-Tic Chess ne contient <strong>aucune publicité</strong>, aucun SDK de pistage publicitaire et ne vend, ne loue ni ne partage vos données personnelles à des tiers à des fins commerciales.
+    </p>
+
+    <h2>5. Suppression de vos données et contact</h2>
+    <div class="note">
+      <p style="margin-top:0;">
+        <strong>Suppression locale :</strong> vous pouvez réinitialiser vos statistiques depuis l'onglet <em>Statistiques</em> ou effacer les données de l'application dans les paramètres Android.
+      </p>
+      <p style="margin-bottom:0;">
+        <strong>Suppression des scores en ligne (Firebase) :</strong> écrivez-nous à
+        <strong>lucas.aulnoit@gmail.com</strong> en précisant le pseudonyme affiché dans le classement ; nous supprimerons vos entrées sous 30 jours maximum.
+      </p>
+    </div>
+
+    <h2>6. Crédits &amp; licences open source</h2>
+    <ul>
+      <li><strong>Stockfish :</strong> moteur d'analyse d'échecs open source distribué sous licence GNU GPLv3.</li>
+      <li><strong>Problèmes tactiques, pièces et sons :</strong> issus des ressources open source de la communauté Lichess (base de puzzles CC0, jeux de pièces et sons standards).</li>
+      <li><strong>chess.js :</strong> bibliothèque de règles d'échecs sous licence BSD-2-Clause.</li>
+    </ul>
+
+    <a class="back" href="./index.html">← Retour à Tac-Tic Chess</a>
+  </main>
+</body>
+</html>
