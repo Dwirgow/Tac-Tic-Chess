@@ -1,0 +1,61 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isOwner(docId) {
+      return isSignedIn()
+        && request.resource.data.userId == request.auth.uid
+        && docId.matches('.*_' + request.auth.uid + '$')
+        && (resource == null || resource.data.userId == request.auth.uid);
+    }
+
+    // 1. Classement du Défi 5 minutes (par date et division)
+    match /artifacts/tacticchess/public/data/scores/{docId} {
+      allow read: if isSignedIn();
+      allow create, update: if isOwner(docId)
+        && request.resource.data.username is string
+        && request.resource.data.username.size() >= 1
+        && request.resource.data.username.size() <= 32
+        && request.resource.data.date is string
+        && request.resource.data.times is list
+        && request.resource.data.times.size() == 5
+        && request.resource.data.elo is int
+        && request.resource.data.elo >= 400
+        && request.resource.data.elo <= 3500;
+      allow delete: if isSignedIn() && resource.data.userId == request.auth.uid;
+    }
+
+    // 2. Classement Mode Survie
+    match /artifacts/tacticchess/public/data/survival_scores/{docId} {
+      allow read: if isSignedIn();
+      allow create, update: if isOwner(docId)
+        && request.resource.data.username is string
+        && request.resource.data.username.size() <= 32
+        && request.resource.data.score is int
+        && request.resource.data.score >= 0
+        && request.resource.data.score <= 200;
+      allow delete: if isSignedIn() && resource.data.userId == request.auth.uid;
+    }
+
+    // 3. Classement Puzzle Rush
+    match /artifacts/tacticchess/public/data/rush_scores/{docId} {
+      allow read: if isSignedIn();
+      allow create, update: if isOwner(docId)
+        && request.resource.data.username is string
+        && request.resource.data.username.size() <= 32
+        && request.resource.data.score is int
+        && request.resource.data.score >= 0
+        && request.resource.data.score <= 200;
+      allow delete: if isSignedIn() && resource.data.userId == request.auth.uid;
+    }
+
+    // Blocage par défaut de tout le reste de la base
+    match /{document=**} {
+      allow read, write: if false;
+    }
+  }
+}
