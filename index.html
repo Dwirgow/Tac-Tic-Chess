@@ -1817,6 +1817,43 @@
           };
 		  
 		  const getHistoryKey = (date) => `${date}_perso`;
+		  
+		  // Flamme quotidienne : nombre de jours consécutifs avec au moins 1 problème terminé (tous modes)
+          const getDayActivityCount = (dStr) => {
+              const logged = activityLog[dStr] || 0;
+              const hEntry = history[getHistoryKey(dStr)];
+              const classicCount = hEntry
+                  ? (hEntry.officialTimes || hEntry.times || []).filter(t => t !== null && t !== undefined && t !== '' && t !== 'NA_0').length
+                  : 0;
+              const survCount = survivalHistory[dStr]?.score || 0;
+              const routineCount = routineConfig.lastCompletedDate === dStr ? 10 : 0;
+              return Math.max(logged, classicCount + survCount, routineCount);
+          };
+
+          const { dailyStreak, hasActivityToday } = useMemo(() => {
+              const cursor = new Date();
+              cursor.setHours(12, 0, 0, 0);
+              const todayStr = toDateString(cursor);
+              const playedToday = getDayActivityCount(todayStr) > 0;
+
+              if (!playedToday) {
+                  cursor.setDate(cursor.getDate() - 1);
+                  if (getDayActivityCount(toDateString(cursor)) === 0) {
+                      return { dailyStreak: 0, hasActivityToday: false };
+                  }
+              }
+
+              let streak = 0;
+              for (let i = 0; i < 3650; i++) {
+                  if (getDayActivityCount(toDateString(cursor)) > 0) {
+                      streak += 1;
+                      cursor.setDate(cursor.getDate() - 1);
+                  } else {
+                      break;
+                  }
+              }
+              return { dailyStreak: streak, hasActivityToday: playedToday };
+          }, [activityLog, history, survivalHistory, routineConfig.lastCompletedDate]);
 
           // Redirige vers Routine si l'ancien mode 'rated' était actif
           useEffect(() => {
@@ -2165,6 +2202,9 @@
               const newElo = Math.max(400, prev.elo + delta);
               const actualDelta = newElo - prev.elo;
 
+              const todayKey = toDateString(new Date());
+              const prevDayDelta = prev.dailyDeltaDate === todayKey ? (prev.dailyDelta || 0) : 0;
+
               const next = {
                   ...prev,
                   elo: newElo,
@@ -2172,6 +2212,8 @@
                   played: playedCount + 1,
                   solved: (prev.solved || 0) + (isSolved ? 1 : 0),
                   lastDelta: actualDelta,
+                  dailyDelta: prevDayDelta + actualDelta,
+                  dailyDeltaDate: todayKey,
                   history: [...(prev.history || [newElo]).slice(-39), newElo],
                   seenIds: [...(prev.seenIds || []).slice(-300), puzzle.id]
               };
@@ -2200,6 +2242,8 @@
                       peakElo: newElo,
                       played: 0,
                       lastDelta: null,
+					  dailyDelta: null,
+					  dailyDeltaDate: null,
                       calibratedFromChessCom: false,
                       history: [...(prev.history || []).slice(-39), newElo]
                   };
@@ -5489,12 +5533,17 @@
                   WebkitBackdropFilter: 'blur(3.5px)'
               };
 
-              // Sur téléphone (ou s'il manque de place sur ordinateur), centrage parfait au milieu de l'écran via Flexbox
+              // Étape 1 (0) : inchangée · Étape 2 (1) : tout en haut · Étapes 3, 4 et 5 (2, 3, 4) : tout en bas
+              const forcedFlexAlign = tourStep === 1
+                  ? 'items-start'
+                  : (tourStep >= 2 ? 'items-end' : null);
+
               const estCardH = 220;
-              const desktopHasVerticalRoom = !isMobile && hasTarget && (
+              const desktopHasVerticalRoom = !forcedFlexAlign && !isMobile && hasTarget && (
                   (vh - holeBottom >= estCardH + 16) || (holeTop >= estCardH + 16)
               );
-              const useCenteredFlex = isMobile || !desktopHasVerticalRoom;
+              const useCenteredFlex = Boolean(forcedFlexAlign) || isMobile || !desktopHasVerticalRoom;
+              const flexAlignClass = forcedFlexAlign || 'items-center';
 
               let desktopCardStyle = null;
               if (!useCenteredFlex) {
@@ -5604,13 +5653,13 @@
                           <div className="fixed inset-0" style={blurPanelStyle} />
                       )}
 
-                      {/* Bulle explicative : centrée au milieu de l'écran sur mobile */}
+                      {/* Bulle explicative : centre (1), haut (2), bas (3, 4 et 5) */}
                       {useCenteredFlex ? (
                           <div
-                              className="fixed inset-0 z-[275] flex items-center justify-center p-4 pointer-events-none"
+                              className={`fixed inset-0 z-[275] flex ${flexAlignClass} justify-center p-3 sm:p-4 pointer-events-none`}
                               style={{
-                                  paddingTop: 'max(1rem, env(safe-area-inset-top, 0px))',
-                                  paddingBottom: 'max(1rem, env(safe-area-inset-bottom, 0px))'
+                                  paddingTop: 'max(0.75rem, env(safe-area-inset-top, 0px))',
+                                  paddingBottom: 'max(0.75rem, env(safe-area-inset-bottom, 0px))'
                               }}
                           >
                               <div
@@ -6482,7 +6531,7 @@
                           </div>
 
                           <div className="flex items-center justify-between text-[10px] text-slate-500 font-mono mt-3 pt-2 border-t border-slate-800/70">
-                              <span>Série actuelle : {routineConfig.streak} j</span>
+                              <span>Série actuelle : {dailyStreak} j</span>
                               <div className="flex items-center gap-1">
                                   <span className="mr-1">Moins</span>
                                   <span className="w-2.5 h-2.5 rounded-[2px] bg-slate-950 border border-slate-800 inline-block" />
@@ -6498,28 +6547,30 @@
               );
           };
 		  
-		  // Graphique Radar (toile d'araignée) grand format optimisé mobile & ordinateur
+		  // Graphique Radar (toile d'araignée) adapté mobile & ordinateur sans texte coupé
           const ThemeRadarChart = () => {
-              const splitRadarLabel = (raw) => {
+              const splitRadarLabel = (raw, maxLen = 10) => {
                   const clean = (raw || '')
                       .replace(' (4+ cps)', '')
                       .replace(' (3 coups)', '')
-                      .replace('intermédiaire', 'interméd.');
-                  if (clean.length <= 10 || !clean.includes(' ')) return [clean];
-                  const words = clean.split(' ');
-                  const mid = Math.floor(clean.length / 2);
-                  let bestIdx = 1;
-                  let bestDiff = 999;
-                  for (let i = 1; i < words.length; i++) {
-                      const l1 = words.slice(0, i).join(' ');
-                      const l2 = words.slice(i).join(' ');
-                      const diff = Math.abs(l1.length - l2.length) + Math.abs(l1.length - mid) * 0.2;
-                      if (diff < bestDiff) {
-                          bestDiff = diff;
-                          bestIdx = i;
+                      .replace('intermédiaire', 'interméd.')
+                      .trim();
+                  if (clean.length <= maxLen || !clean.includes(' ')) return [clean];
+                  const words = clean.split(/\s+/);
+                  const lines = [];
+                  let current = '';
+                  for (const w of words) {
+                      if (!current) {
+                          current = w;
+                      } else if ((current + ' ' + w).length <= maxLen) {
+                          current += ' ' + w;
+                      } else {
+                          lines.push(current);
+                          current = w;
                       }
                   }
-                  return [words.slice(0, bestIdx).join(' '), words.slice(bestIdx).join(' ')];
+                  if (current) lines.push(current);
+                  return lines.slice(0, 3);
               };
 
               const playedThemes = Object.entries(themeStats)
@@ -6531,7 +6582,7 @@
                   return {
                       key: k,
                       fullLabel: rawLabel,
-                      lines: splitRadarLabel(rawLabel),
+                      lines: splitRadarLabel(rawLabel, 10),
                       solved: v.solved,
                       total: v.total,
                       pct: Math.round((v.solved / v.total) * 100)
@@ -6556,13 +6607,13 @@
                   );
               }
 
-              // Format carré 340x344 quasi 1:1 avec l'écran mobile (toile ~3x plus grande en surface)
-              const W = 340;
-              const H = 344;
-              const cx = 170;
-              const cy = 174;
-              const R = 102;
-              const R_lbl = 114;
+              // Marges latérales élargies (92-106 px de chaque côté) pour ne jamais couper les pourcentages sur téléphone
+              const W = 368;
+              const H = 336;
+              const cx = 184;
+              const cy = 168;
+              const R = 80;
+              const R_lbl = 90;
               const levels = [0.25, 0.5, 0.75, 1];
               const startAngle = -Math.PI / 2 + ((n === 4 || n === 8) ? Math.PI / n : 0);
 
@@ -6583,8 +6634,8 @@
               const polygonStr = dataPoints.map(p => `${p.x.toFixed(1)},${p.y.toFixed(1)}`).join(' ');
 
               return (
-                  <div className="bg-slate-900/80 border border-slate-800 rounded-2xl px-3 py-4 sm:p-6 space-y-3">
-                      <div className="flex items-start justify-between gap-2 px-1 sm:px-0">
+                  <div className="bg-slate-900/80 border border-slate-800 rounded-2xl px-2.5 py-4 sm:p-6 space-y-3">
+                      <div className="flex items-start justify-between gap-2 px-1.5 sm:px-0">
                           <div>
                               <span className="text-[11px] font-semibold uppercase tracking-wider text-amber-400">Profil tactique</span>
                               <h3 className="text-base font-bold text-slate-100 mt-0.5">Forces & Faiblesses</h3>
@@ -6592,9 +6643,9 @@
                           <span className="text-xs font-mono text-slate-500 shrink-0">{n} pointes actives</span>
                       </div>
 
-                      <div className="bg-slate-950/60 px-0.5 py-2 sm:p-3.5 rounded-xl border border-slate-800">
+                      <div className="bg-slate-950/60 px-0.5 py-2 sm:p-3 rounded-xl border border-slate-800">
                           <svg viewBox={`0 0 ${W} ${H}`} className="w-full max-w-[440px] mx-auto h-auto block select-none">
-                              {/* Grilles concentriques renforcées */}
+                              {/* Grilles concentriques */}
                               <g className="text-slate-500" opacity="0.38">
                                   {levels.map((lvl, li) => {
                                       const ringPts = axes.map((_, i) => {
@@ -6629,45 +6680,40 @@
                               </g>
 
                               {/* Repères 50% et 100% */}
-                              <text x={cx + 5} y={cy - R * 0.5 + 3} fontSize="9.5" fontWeight="600" fill="currentColor" className="text-slate-500 font-mono">50%</text>
-                              <text x={cx + 5} y={cy - R + 10} fontSize="9.5" fontWeight="600" fill="currentColor" className="text-slate-500 font-mono">100%</text>
+                              <text x={cx + 4} y={cy - R * 0.5 + 3} fontSize="9" fontWeight="600" fill="currentColor" className="text-slate-500 font-mono">50%</text>
+                              <text x={cx + 4} y={cy - R + 10} fontSize="9" fontWeight="600" fill="currentColor" className="text-slate-500 font-mono">100%</text>
 
                               {/* Surface de réussite */}
                               <polygon
                                   points={polygonStr}
                                   fill="rgba(245, 158, 11, 0.26)"
                                   stroke="#f59e0b"
-                                  strokeWidth="2.6"
+                                  strokeWidth="2.5"
                                   strokeLinejoin="round"
                               />
 
-                              {/* Sommets interactifs + libellés multi-lignes lisibles sur mobile */}
+                              {/* Sommets interactifs + libellés multi-lignes contenus dans le cadre */}
                               {dataPoints.map((p, i) => {
                                   const tip = getPt(i, 1, R);
                                   const lp = getPt(i, 1, R_lbl);
                                   const scoreText = `${p.axis.pct}% (${p.axis.solved}/${p.axis.total})`;
-                                  const maxChars = Math.max(...p.axis.lines.map(l => l.length), scoreText.length);
-                                  const estWidth = maxChars * 6.1;
+                                  const scoreLines = scoreText.length > 11
+                                      ? [`${p.axis.pct}%`, `(${p.axis.solved}/${p.axis.total})`]
+                                      : [scoreText];
 
-                                  let lx = lp.x;
+                                  const lx = lp.x;
                                   let anchor = 'middle';
                                   if (Math.abs(lp.cos) >= 0.24) {
-                                      if (lp.cos > 0) {
-                                          anchor = 'start';
-                                          if (lx + estWidth > W - 3) lx = Math.max(tip.x + 5, W - 3 - estWidth);
-                                      } else {
-                                          anchor = 'end';
-                                          if (lx - estWidth < 3) lx = Math.min(tip.x - 5, 3 + estWidth);
-                                      }
+                                      anchor = lp.cos > 0 ? 'start' : 'end';
                                   }
 
-                                  const lineH = 12.5;
-                                  const totalLines = p.axis.lines.length + 1;
+                                  const lineH = 12;
+                                  const totalLines = p.axis.lines.length + scoreLines.length;
                                   let firstY;
                                   if (lp.sin < -0.55) {
-                                      firstY = lp.y - 2 - (totalLines - 1) * lineH;
+                                      firstY = lp.y - (totalLines - 1) * lineH;
                                   } else if (lp.sin > 0.55) {
-                                      firstY = lp.y + 9;
+                                      firstY = lp.y + 8;
                                   } else {
                                       firstY = lp.y + 3 - ((totalLines - 1) * lineH) / 2;
                                   }
@@ -6685,18 +6731,17 @@
                                           }}
                                           className="cursor-pointer"
                                       >
-                                          <title>{`${p.axis.fullLabel} : ${p.axis.pct}% (${p.axis.solved}/${p.axis.total}) — Cliquer pour s'entraîner`}</title>
-                                          {/* Zone tactile élargie pour le pouce sur téléphone */}
+                                          <title>{`${p.axis.fullLabel} : ${scoreText} — Cliquer pour s'entraîner`}</title>
                                           <circle cx={tip.x} cy={tip.y} r="18" fill="transparent" />
-                                          <circle cx={p.x} cy={p.y} r="5.2" fill={dotColor} stroke="#0f172a" strokeWidth="1.75" />
+                                          <circle cx={p.x} cy={p.y} r="5" fill={dotColor} stroke="#0f172a" strokeWidth="1.75" />
 
                                           {p.axis.lines.map((lineStr, li) => (
                                               <text
-                                                  key={li}
+                                                  key={`lbl-${li}`}
                                                   x={lx.toFixed(1)}
                                                   y={(firstY + li * lineH).toFixed(1)}
                                                   textAnchor={anchor}
-                                                  fontSize="11.5"
+                                                  fontSize="11"
                                                   fontWeight="700"
                                                   fill="currentColor"
                                                   className="text-slate-200"
@@ -6704,17 +6749,20 @@
                                                   {lineStr}
                                               </text>
                                           ))}
-                                          <text
-                                              x={lx.toFixed(1)}
-                                              y={(firstY + p.axis.lines.length * lineH).toFixed(1)}
-                                              textAnchor={anchor}
-                                              fontSize="11"
-                                              fontWeight="700"
-                                              fill="currentColor"
-                                              className={`font-mono ${pctClass}`}
-                                          >
-                                              {scoreText}
-                                          </text>
+                                          {scoreLines.map((sLine, si) => (
+                                              <text
+                                                  key={`sc-${si}`}
+                                                  x={lx.toFixed(1)}
+                                                  y={(firstY + (p.axis.lines.length + si) * lineH).toFixed(1)}
+                                                  textAnchor={anchor}
+                                                  fontSize="10.5"
+                                                  fontWeight="700"
+                                                  fill="currentColor"
+                                                  className={`font-mono ${pctClass}`}
+                                              >
+                                                  {sLine}
+                                              </text>
+                                          ))}
                                       </g>
                                   );
                               })}
@@ -7036,11 +7084,21 @@
                               >
                                   <span className="text-[11px] font-medium text-slate-400">Elo</span>
                                   <span className="text-xs sm:text-sm font-mono font-bold text-amber-400">{ratedState.elo}</span>
-                                  {ratedState.lastDelta !== null && (
-                                      <span className={`text-[10px] sm:text-[11px] font-mono font-semibold ${ratedState.lastDelta >= 0 ? 'text-emerald-400' : 'text-rose-400'}`}>
-                                          {ratedState.lastDelta >= 0 ? `+${ratedState.lastDelta}` : ratedState.lastDelta}
-                                      </span>
-                                  )}
+                                  {(() => {
+                                      const todayKey = toDateString(new Date());
+                                      const dayDelta = (ratedState.dailyDeltaDate === todayKey && typeof ratedState.dailyDelta === 'number')
+                                          ? ratedState.dailyDelta
+                                          : null;
+                                      if (dayDelta === null) return null;
+                                      const deltaCls = dayDelta > 0
+                                          ? 'text-emerald-400'
+                                          : (dayDelta < 0 ? 'text-rose-400' : 'text-slate-400');
+                                      return (
+                                          <span title="Variation Elo cumulée aujourd'hui" className={`text-[10px] sm:text-[11px] font-mono font-semibold ${deltaCls}`}>
+                                              {dayDelta > 0 ? `+${dayDelta}` : dayDelta}
+                                          </span>
+                                      );
+                                  })()}
                               </button>
 
                               {/* Droite : Objectif Elo + Paramètres */}
@@ -7125,7 +7183,7 @@
 										  </div>
                                           <div className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full bg-slate-950 border border-slate-800 text-xs font-medium text-slate-300">
                                               <IconFlame size={14} className="text-amber-400" />
-                                              <span className="font-mono font-bold text-slate-100">{routineConfig.streak}</span> j
+                                              <span className="font-mono font-bold text-slate-100">{dailyStreak}</span> j
                                           </div>
                                       </div>
 
@@ -7865,7 +7923,7 @@
 												  </div>
                                                   <div className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full bg-slate-950 border border-slate-800 text-xs font-medium text-slate-300">
                                                       <IconFlame size={14} className="text-amber-400" />
-                                                      <span className="font-mono font-bold text-slate-100">{routineConfig.streak}</span> j
+                                                      <span className="font-mono font-bold text-slate-100">{dailyStreak}</span> j
                                                   </div>
                                               </div>
 
@@ -9880,7 +9938,7 @@
                                       <h1 className="text-2xl font-bold text-slate-100 mt-0.5">Séance terminée</h1>
                                   </div>
                                   <div className="inline-flex items-center gap-1.5 px-3 py-1 bg-slate-950 border border-slate-800 rounded-full text-xs font-mono text-amber-400">
-                                      <IconFlame size={14} /> {routineConfig.streak} j
+                                      <IconFlame size={14} /> {dailyStreak} j
                                   </div>
                               </div>
 
